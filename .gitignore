@@ -1,0 +1,68 @@
+# Git ignore for project
+# Ignore environment files with secrets
+.env
+.env.*
+.env.local
+.env.test
+.env.production
+
+# Python virtual environments
+.venv/
+venv/
+env/
+build/
+dist/
+
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Distribution / packaging
+*.egg-info/
+*.egg
+
+# Test / tooling caches
+.pytest_cache/
+.mypy_cache/
+
+# IDE/editor directories
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs and reports
+*.log
+reports/
+
+# Jupyter checkpoints
+.ipynb_checkpoints
+
+# Temporary files
+*.tmp
+*.temp
+*~
+
+# Secrets / keys (placeholder)
+.secrets/
+
+# Archives and binary artifacts
+*.zip
+*.tar.gz
+*.whl
+
+# Node / frontend
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# Misc
+.coverage
+coverage/
+.ropeproject/
