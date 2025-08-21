@@ -1,0 +1,57 @@
+URGENT CODE FIXING TASK: CURRENT BROKEN CODE: {"role": "model"}
+ERROR DETAILS: Error: Return code: 0
+Stderr: 
+Stdout: 
+
+Code:
+{"role": "model"}
+
+Task breakdown:
+**Question 1: From employees.csv, calculate average salary per department.**
+
+1.  Group the data by the 'department' column.
+2.  Calculate the average of the 'salary' column for each group.
+3.  Output the department and the calculated average salary.
+
+**Question 2: Generate a pie chart of headcount by department (base64).**
+
+1.  Group the data by the 'department' column.
+2.  Count the number of employees in each department (headcount).
+3.  Generate a pie chart with department names as labels and headcount as values.
+4.  Encode the pie chart as a base64 string.
+
+**Question 3: From annual_report.pdf, extract revenue and net profit values.**
+
+1.  Extract text data from the annual_report.pdf file.
+2.  Search for the string "Revenue" (or a suitable keyword) and extract the numerical value associated with it.
+3.  Search for the string "Net Profit" (or a suitable keyword) and extract the numerical value associated with it.
+4.  Output the extracted revenue and net profit values.
+
+AVAILABLE DATA (use these exact sources): {'provided_csv': {'filename': 'ProvidedCSV.csv', 'shape': (5, 3), 'columns': ['Name', 'Department', 'Salary'], 'sample_data': [{'Name': 'Alice', 'Department': 'Sales', 'Salary': 70000}, {'Name': 'Bob', 'Department': 'Engineering', 'Salary': 90000}, {'Name': 'Charlie', 'Department': 'Sales', 'Salary': 72000}], 'description': 'User-provided CSV file: employees.csv (cleaned and formatted)', 'formatting_applied': {'formatted_columns': [{'column': 'Salary', 'type': 'currency', 'target_dtype': 'int64', 'confidence': 'high', 'null_count': np.int64(0), 'sample_before': [70000, 90000, 72000], 'sample_after': [70000, 90000, 72000]}], 'errors': [], 'column_info': {'Salary': {'is_numeric': True, 'numeric_type': 'currency', 'target_dtype': 'int64', 'cleaning_needed': False, 'confidence': 'high', 'description': "Represents monetary values (salary). It's already in integer format and seems clean."}}, 'identification_method': 'llm_gemini'}}, 'provided_html': None, 'provided_json': None, 'provided_sql': None, 'scraped_data': [], 'database_files': [{'filename': 'database_1', 'source_url': 'ProvidedCSV.csv', 'format': 'csv', 'schema': {'columns': ['Name', 'Department', 'Salary'], 'column_types': {'Name': 'VARCHAR', 'Department': 'VARCHAR', 'Salary': 'BIGINT'}}, 'description': 'User-provided CSV file: employees.csv (cleaned and formatted)', 'access_query': "SELECT * FROM read_csv_auto('ProvidedCSV.csv', SAMPLE_SIZE=2048)", 'from_clause': "read_csv_auto('ProvidedCSV.csv', SAMPLE_SIZE=2048)", 'preview_limit_sql': "SELECT * FROM read_csv_auto('ProvidedCSV.csv', SAMPLE_SIZE=2048) LIMIT 10", 'sample_data': [{'Name': 'Alice', 'Department': 'Sales', 'Salary': 70000}, {'Name': 'Bob', 'Department': 'Engineering', 'Salary': 90000}, {'Name': 'Charlie', 'Department': 'Sales', 'Salary': 72000}], 'total_columns': 3}], 'pdf_extracted_tables': [], 'extracted_from_archives': {'csv_files': [], 'html_files': [], 'json_files': [], 'excel_files': [], 'sql_files': []}, 'extracted_from_text_images': [{'filename': 'extracted_data_questions_txt.csv', 'source': 'extracted_from_questions.txt', 'shape': [1, 2], 'columns': ['1. From employees.csv', 'calculate average salary per department.'], 'data_types': {'1. From employees.csv': 'object', 'calculate average salary per department.': 'object'}, 'sample_data': [{'1. From employees.csv': '3', 'calculate average salary per department.': 'extract revenue and net profit values.'}], 'extraction_method': 'gemini_pro_or_ocr', 'processing_timestamp': 1755787989.1911976}], 'total_sources': 2}
+
+FIXING INSTRUCTIONS:
+1. Fix the specific error mentioned above
+2. Use ONLY the data sources listed in AVAILABLE DATA section
+3. DO NOT add placeholder URLs or fake data
+4. For SQL/DuckDB GROUP BY errors:
+   - If using CASE expressions in ORDER BY, repeat the full CASE expression
+   - Don't reference column names directly in ORDER BY when using GROUP BY with CASE
+   - Example fix: Replace 'ORDER BY study_hours_per_week' with 'ORDER BY 1' or repeat the CASE
+5. For date/time functions:
+   - Use DATEDIFF('day', start_date, end_date) for number of days
+   - Use date_part() only on actual DATE/TIMESTAMP/INTERVAL types
+   - Always check the DuckDB function signature before applying a function
+   - If a function call results in a type mismatch, either cast to the required type or choose an alternative function that directly returns the needed value
+6. DO NOT create imaginary answers - process actual data
+7. Ensure final output is valid JSON using json.dumps()
+8. Make the code complete and executable
+
+COMMON FIXES NEEDED:
+- Replace placeholder URLs with actual ones from data_summary
+- Fix file path references to match available files
+- Add missing imports (especially matplotlib.pyplot as plt)
+- Fix SQL GROUP BY clause errors (use ORDER BY 1, 2, 3 for positional ordering)
+- Fix syntax errors
+- Ensure proper JSON output format
+
+Return ONLY the corrected Python code (no markdown, no explanations):

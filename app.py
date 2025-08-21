@@ -1,7 +1,11 @@
 import os
-from fastapi import FastAPI, UploadFile, File, Request, Form
+from fastapi import FastAPI, UploadFile, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
+try:
+    from fastapi.templating import Jinja2Templates
+except Exception:
+    Jinja2Templates = None
 from matplotlib.style import context
 import uvicorn
 import base64
@@ -29,18 +33,77 @@ import shutil
 import asyncio
 import matplotlib.pyplot as plt
 import pdfplumber
-import openpyxl
 from openpyxl import load_workbook
 
 app = FastAPI()
+templates = None
+if Jinja2Templates is not None:
+    try:
+        templates = Jinja2Templates(directory="templates")
+    except Exception as e:
+        print(f"Could not initialize Jinja2Templates: {e}")
 load_dotenv()
+
+# Serve the UI at GET / by rendering templates/index.html when available.
+@app.get("/", response_class=HTMLResponse)
+async def root(request: Request):
+    if templates is not None:
+        return templates.TemplateResponse("index.html", {"request": request})
+    template_path = os.path.join(os.path.dirname(__file__), "templates", "index.html")
+    if os.path.isfile(template_path):
+        try:
+            with open(template_path, "r", encoding="utf-8") as f:
+                return HTMLResponse(f.read())
+        except Exception as e:
+            print(f"Could not read templates/index.html: {e}")
+    fallback = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
+        "<title>Data Analyst Agent</title></head><body style='font-family:system-ui,Segoe UI,Arial;padding:24px'>"
+        "<h1>Data Analyst Agent</h1>"
+        "<p>The full frontend is available at <code>templates/index.html</code> if you install <strong>jinja2</strong> "
+        "or run with the templates package available.</p>"
+        "<p>Use the API endpoint <code>POST /api</code> (proxied to <code>/aianalyst/</code>) to submit a questions file and optional dataset.</p>"
+        "<pre>curl -X POST http://localhost:8000/api -F \"questions_file=@/path/questions.txt\" -F \"data_file=@/path/data.csv\"</pre>"
+        "<p>See README.md for more details.</p>"
+        "</body></html>"
+    )
+    return HTMLResponse(fallback)
+
+
+# Lightweight proxy: accept multipart/form-data at /api and forward it
+# internally to the existing /aianalyst/ endpoint so the UI can use /api.
+@app.post("/api")
+async def api_proxy(request: Request):
+    form = await request.form()
+    files = []
+    data = {}
+
+    for key, value in form.multi_items():
+        if hasattr(value, "filename") and value.filename:
+            contents = await value.read()
+            files.append((key, (value.filename, contents, value.content_type or "application/octet-stream")))
+        else:
+            data[key] = str(value)
+
+    # Use httpx AsyncClient with app parameter to call the internal FastAPI app
+    async with httpx.AsyncClient(app=app, base_url="http://testserver") as client:
+        try:
+            resp = await client.post("/aianalyst/", data=data, files=files, timeout=300.0)
+        except Exception as e:
+            return JSONResponse(status_code=500, content={"error": f"Internal proxy error: {str(e)}"})
+
+    # Forward JSON response or raw text
+    try:
+        return JSONResponse(status_code=resp.status_code, content=resp.json())
+    except Exception:
+        return HTMLResponse(resp.text, status_code=resp.status_code)
 
 # --- Precise file tracking & cleanup helpers ---
 def _snapshot_files(root: str = ".") -> set[str]:
     """Get a snapshot of all files under root as relative paths."""
     files = set()
     for dirpath, dirnames, filenames in os.walk(root):
-        # skip virtual envs or cache folders commonly present
         parts = os.path.relpath(dirpath, root).split(os.sep)
         if any(p in {".git", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache"} for p in parts):
             continue
@@ -56,20 +119,19 @@ def _cleanup_created_files(files_to_delete: set[str]) -> int:
     for rel_path in files_to_delete:
         try:
             path = os.path.normpath(rel_path)
-            # handle paths that might already be absolute
             if not os.path.isabs(path):
                 path = os.path.join(".", path) if path != "." else "."
             if os.path.isfile(path):
                 os.remove(path)
                 deleted += 1
-                print(f"🗑️ Deleted: {path}")
+                print(f"Deleted: {path}")
             elif os.path.isdir(path):
                 shutil.rmtree(path)
                 deleted += 1
-                print(f"🗑️ Deleted directory: {path}")
+                print(f"Deleted directory: {path}")
         except Exception as e:
-            print(f"⚠️ Could not delete {rel_path}: {e}")
-    print(f"🧹 Cleanup complete: {deleted} files/directories deleted")
+            print(f"Could not delete {rel_path}: {e}")
+    print(f"Cleanup complete: {deleted} files/directories deleted")
     return deleted
 
 def track_created_file(filename: str, created_files_set: set = None) -> str:
@@ -78,7 +140,7 @@ def track_created_file(filename: str, created_files_set: set = None) -> str:
     normalized_filename = os.path.normpath(filename)
     if created_files_set is not None:
         created_files_set.add(normalized_filename)
-        print(f"📁 Tracking file for cleanup: {normalized_filename}")
+        print(f"Tracking file for cleanup: {normalized_filename}")
     return normalized_filename
 
 app.add_middleware(
@@ -139,7 +201,7 @@ def _penalize_gemini_key(key: str, cooldown_seconds: int = 120):
     if not key:
         return
     gemini_key_manager_penalties[key] = time.time() + float(cooldown_seconds)
-    print(f"⚠️ Penalized Gemini key { _mask_key(key) } for {cooldown_seconds}s")
+    print(f"Penalized Gemini key { _mask_key(key) } for {cooldown_seconds}s")
 
 async def _get_next_gemini_key(exclude: set = None, allow_penalized: bool = False):
     """Return next available key not in exclude and not penalized (unless allow_penalized=True).
@@ -153,7 +215,6 @@ async def _get_next_gemini_key(exclude: set = None, allow_penalized: bool = Fals
     global gemini_key_manager_index
     async with gemini_key_manager_lock:
         n = len(gemini_key_manager_keys)
-        # iterate through all keys starting from current index
         for _ in range(n):
             idx = gemini_key_manager_index % n
             candidate = gemini_key_manager_keys[idx]
@@ -162,7 +223,6 @@ async def _get_next_gemini_key(exclude: set = None, allow_penalized: bool = Fals
                 continue
             if allow_penalized or (not _is_penalized(candidate)):
                 return candidate
-        # nothing matched
         return None
 
 def _init_gemini_key_manager():
@@ -173,10 +233,9 @@ def _init_gemini_key_manager():
     gemini_key_manager_index = 0
     gemini_key_manager_penalties = {}
     if not keys:
-        print("⚠️ No Gemini API keys configured (gemini_api* environment variables are empty).")
+        print("No Gemini API keys configured (gemini_api* environment variables are empty).")
     else:
         print(f"Initialized Gemini key manager with {len(keys)} key(s).")
-# Initialize once at import time
 _init_gemini_key_manager()
 
 # Claude API configuration
@@ -243,7 +302,6 @@ async def extract_archive_contents(file_upload: UploadFile, temp_dir: str) -> di
         file_bytes = await file_upload.read()
         filename_lower = file_upload.filename.lower() if file_upload.filename else ""
         
-        # Create a temporary file to store the archive
         temp_archive_path = os.path.join(temp_dir, file_upload.filename or "archive")
         with open(temp_archive_path, "wb") as f:
             f.write(file_bytes)
@@ -251,9 +309,8 @@ async def extract_archive_contents(file_upload: UploadFile, temp_dir: str) -> di
         extract_dir = os.path.join(temp_dir, "extracted")
         os.makedirs(extract_dir, exist_ok=True)
         
-        # Determine archive type and extract
         if filename_lower.endswith(('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tar.xz')):
-            print(f"📦 Extracting TAR archive: {file_upload.filename}")
+            print(f"Extracting TAR archive: {file_upload.filename}")
             with tarfile.open(temp_archive_path, 'r:*') as tar:
                 # Security check: prevent path traversal
                 def is_within_directory(directory, target):
@@ -270,26 +327,25 @@ async def extract_archive_contents(file_upload: UploadFile, temp_dir: str) -> di
                             try:
                                 member.name = os.path.basename(member.name)  # Flatten structure
                                 tar.extract(member, extract_dir)
-                                print(f"  ✅ Extracted: {member.name}")
+                                print(f"Extracted: {member.name}")
                             except Exception as e:
-                                print(f"  ⚠️ Failed to extract {member.name}: {e}")
+                                print(f"Failed to extract {member.name}: {e}")
                                 
         elif filename_lower.endswith(('.zip', '.jar')):
-            print(f"📦 Extracting ZIP archive: {file_upload.filename}")
+            print(f"Extracting ZIP archive: {file_upload.filename}")
             with zipfile.ZipFile(temp_archive_path, 'r') as zip_ref:
                 for member in zip_ref.namelist():
-                    if not member.endswith('/'):  # Skip directories
                         # Sanitize the path and flatten structure
                         safe_filename = os.path.basename(member)
                         safe_path = os.path.join(extract_dir, safe_filename)
                         try:
                             with zip_ref.open(member) as source, open(safe_path, "wb") as target:
                                 target.write(source.read())
-                            print(f"  ✅ Extracted: {safe_filename}")
+                            print(f"Extracted: {safe_filename}")
                         except Exception as e:
-                            print(f"  ⚠️ Failed to extract {member}: {e}")
+                            print(f"Failed to extract {member}: {e}")
         else:
-            print(f"❌ Unsupported archive format: {filename_lower}")
+            print(f"Unsupported archive format: {filename_lower}")
             return extracted_files
         
         # Categorize extracted files
@@ -317,13 +373,13 @@ async def extract_archive_contents(file_upload: UploadFile, temp_dir: str) -> di
                 else:
                     extracted_files['other_files'].append(file_path)
         
-        print(f"📦 Archive extraction complete:")
+        print(f"Archive extraction complete:")
         for category, files in extracted_files.items():
             if files:
                 print(f"  {category}: {len(files)} files")
                 
     except Exception as e:
-        print(f"❌ Error extracting archive {file_upload.filename}: {e}")
+        print(f"Error extracting archive {file_upload.filename}: {e}")
     
     return extracted_files
 
@@ -334,7 +390,7 @@ def read_prompt_file(filename: str, default: str = "") -> str:
         with open(filename, encoding="utf-8") as f:
             return f.read()
     except FileNotFoundError:
-        print(f"⚠️ Prompt file not found: {filename}. Using default content.")
+        print(f"Prompt file not found: {filename}. Using default content.")
         return default
 
 async def ping_gemini(question_text, relevant_context="", max_tries=3):
@@ -343,7 +399,7 @@ async def ping_gemini(question_text, relevant_context="", max_tries=3):
     tried_keys = set()
 
     if not gemini_key_manager_keys:
-        print("❌ ping_gemini: no Gemini keys configured")
+        print("ping_gemini: no Gemini keys configured")
         return {"error": "No Gemini API keys configured"}
 
     while attempt <= max_tries:
@@ -355,7 +411,7 @@ async def ping_gemini(question_text, relevant_context="", max_tries=3):
             all_penalized = True
 
         if api_key is None:
-            print("❌ ping_gemini: no available Gemini keys to use")
+            print("ping_gemini: no available Gemini keys to use")
             return {"error": "No Gemini API keys configured"}
 
         try:
@@ -407,7 +463,6 @@ async def ping_gemini(question_text, relevant_context="", max_tries=3):
                     if attempt <= max_tries:
                         print(f"Retrying with a different key... ({max_tries - (attempt-1)} attempts remaining)")
                     continue
-
                 # Unexpected: raise to be caught below
                 response.raise_for_status()
         except httpx.RequestError as e:
@@ -489,7 +544,7 @@ async def ping_gemini_pro(question_text, relevant_context="", max_tries=3):
     tried_keys = set()
 
     if not gemini_key_manager_keys:
-        print("❌ ping_gemini_pro: no Gemini keys configured")
+        print("ping_gemini_pro: no Gemini keys configured")
         return {"error": "No Gemini API keys configured"}
 
     while attempt <= max_tries:
@@ -500,7 +555,7 @@ async def ping_gemini_pro(question_text, relevant_context="", max_tries=3):
             all_penalized = True
 
         if api_key is None:
-            print("❌ ping_gemini_pro: no available Gemini keys to use")
+            print("ping_gemini_pro: no available Gemini keys to use")
             return {"error": "No Gemini API keys configured"}
 
         try:
@@ -709,10 +764,6 @@ def extract_content_from_response(response):
         print(f"Error extracting content from response: {e}")
         return None
 
-
-
-
-
 def extract_json_from_output(output: str) -> str:
     """Extract JSON from output that might contain extra text"""
 # Split by lines and look for JSON on each line
@@ -819,10 +870,10 @@ async def extract_all_urls_and_databases(question_text: str, uploaded_files: lis
     }}
     
     EXAMPLES:
-    ✅ EXTRACT: "s3://bucket/data/file.parquet?region=us-east-1" (complete S3 URL)
-    ✅ EXTRACT: "https://api.example.com/data.csv" (working data URL)
-    ❌ IGNORE: "data/pdf/year=xyz/court=xyz/file.pdf" (example path with placeholders)
-    ❌ IGNORE: "https://documentation-site.com/" (reference link, not data)
+    EXTRACT: "s3://bucket/data/file.parquet?region=us-east-1" (complete S3 URL)
+    EXTRACT: "https://api.example.com/data.csv" (working data URL)
+    IGNORE: "data/pdf/year=xyz/court=xyz/file.pdf" (example path with placeholders)
+    IGNORE: "https://documentation-site.com/" (reference link, not data)
     
     Be very selective - only extract what is actually needed and usable.
     """
@@ -831,12 +882,12 @@ async def extract_all_urls_and_databases(question_text: str, uploaded_files: lis
     try:
         # Check if response has error
         if "error" in response:
-            print(f"❌ Gemini API error: {response['error']}")
+            print(f"Gemini API error: {response['error']}")
             return extract_urls_with_regex(question_text, uploaded_files)
         
         # Extract text from response
         if "candidates" not in response or not response["candidates"]:
-            print("❌ No candidates in Gemini response")
+            print("No candidates in Gemini response")
             return extract_urls_with_regex(question_text, uploaded_files)
         
         response_text = response["candidates"][0]["content"]["parts"][0]["text"]
@@ -972,7 +1023,7 @@ async def scrape_all_urls(urls: list, created_files: set = None) -> list:
     
     for i, url in enumerate(urls):
         try:
-            print(f"🌐 Scraping URL {i+1}/{len(urls)}: {url}")
+            print(f"Scraping URL {i+1}/{len(urls)}: {url}")
             
             # Create enhanced config for web scraping
             source_config = {
@@ -988,8 +1039,8 @@ async def scrape_all_urls(urls: list, created_files: set = None) -> list:
             try:
                 result = await sourcer.extract_data(source_config)
             except Exception as extract_error:
-                print(f"⚠️ Primary extraction failed: {extract_error}")
-                print("🔄 Trying alternative extraction method...")
+                print(f"Primary extraction failed: {extract_error}")
+                print("Trying alternative extraction method...")
                 
                 # Fallback: try direct table extraction
                 try:
@@ -1017,12 +1068,12 @@ async def scrape_all_urls(urls: list, created_files: set = None) -> list:
                                 "table_names": ["Fallback_Table"]
                             }
                         }
-                        print("✅ Fallback extraction successful")
+                        print("Fallback extraction successful")
                     else:
                         raise Exception("Fallback extraction also failed")
                         
                 except Exception as fallback_error:
-                    print(f"❌ Both primary and fallback extraction failed: {fallback_error}")
+                    print(f"Both primary and fallback extraction failed: {fallback_error}")
                     # Try to save whatever content we can get
                     try:
                         html_content = await sourcer._smart_fetch_webpage(url)
@@ -1035,10 +1086,10 @@ async def scrape_all_urls(urls: list, created_files: set = None) -> list:
                             f.write(html_content)
                         
                         created_files.add(os.path.normpath(html_filename))
-                        print(f"💾 Saved HTML content to {html_filename} for manual review")
+                        print(f"Saved HTML content to {html_filename} for manual review")
                         
                     except Exception:
-                        print(f"❌ Complete failure for URL: {url}")
+                        print(f"Complete failure for URL: {url}")
                     
                     continue
             
@@ -1072,7 +1123,7 @@ async def scrape_all_urls(urls: list, created_files: set = None) -> list:
                             # Fallback encoding
                             df.to_csv(filename, index=False, encoding="utf-8-sig")
                         except Exception as save_error:
-                            print(f"⚠️ Error saving CSV, trying alternative method: {save_error}")
+                            print(f"Error saving CSV, trying alternative method: {save_error}")
                             # Clean problematic characters and retry
                             df_clean = df.copy()
                             for col in df_clean.columns:
@@ -1104,11 +1155,11 @@ async def scrape_all_urls(urls: list, created_files: set = None) -> list:
                         
                         scraped_data.append(table_info)
                         
-                        print(f"💾 Saved {table_name} as {filename}")
-                        print(f"   📊 Size: {df.shape[0]} rows × {df.shape[1]} columns")
-                        print(f"   🔢 Numeric: {table_info['data_quality']['numeric_columns']} cols")
-                        print(f"   📝 Text: {table_info['data_quality']['text_columns']} cols")
-                        print(f"   💯 Data completeness: {100 - table_info['data_quality']['null_percentage']:.1f}%")
+                        print(f"Saved {table_name} as {filename}")
+                        print(f"Size: {df.shape[0]} rows × {df.shape[1]} columns")
+                        print(f"Numeric: {table_info['data_quality']['numeric_columns']} cols")
+                        print(f"Text: {table_info['data_quality']['text_columns']} cols")
+                        print(f"Data completeness: {100 - table_info['data_quality']['null_percentage']:.1f}%")
             
             # Handle old single table format for backward compatibility
             elif "dataframe" in result:
@@ -1136,10 +1187,10 @@ async def scrape_all_urls(urls: list, created_files: set = None) -> list:
                         "extraction_method": "legacy_format"
                     })
                     
-                    print(f"💾 Saved legacy format data as {filename}")
+                    print(f"Saved legacy format data as {filename}")
                     
         except Exception as e:
-            print(f"❌ Complete failure processing URL {url}: {e}")
+            print(f"Complete failure processing URL {url}: {e}")
             # Log the error for debugging
             error_log = f"scraping_error_url{i+1}.log"
             with open(error_log, 'w', encoding='utf-8') as f:
@@ -1169,9 +1220,9 @@ async def scrape_all_urls(urls: list, created_files: set = None) -> list:
                 f.write("\n")
         
         created_files.add(os.path.normpath(summary_filename))
-        print(f"📋 Created scraping summary: {summary_filename}")
+        print(f"Created scraping summary: {summary_filename}")
     
-    print(f"\n✅ Web scraping complete: {len(scraped_data)} tables extracted from {len(urls)} URLs")
+    print(f"\n Web scraping complete: {len(scraped_data)} tables extracted from {len(urls)} URLs")
     return scraped_data
 
 
@@ -1192,12 +1243,12 @@ def columns_match(cols1, cols2, threshold=0.6):
     norm_cols2 = normalize_column_names(cols2)
     
     if len(norm_cols1) != len(norm_cols2):
-        print(f"   🔍 Column count mismatch: {len(norm_cols1)} vs {len(norm_cols2)}")
+        print(f"Column count mismatch: {len(norm_cols1)} vs {len(norm_cols2)}")
         return False
     
     # Check exact match first
     if norm_cols1 == norm_cols2:
-        print(f"   ✅ Exact column match found")
+        print(f"Exact column match found")
         return True
     
     # Check similarity for each column pair
@@ -1211,11 +1262,11 @@ def columns_match(cols1, cols2, threshold=0.6):
                 similarity = len(set(c1.split()) & set(c2.split())) / max(len(c1.split()), len(c2.split()))
                 if similarity >= threshold:
                     matches += 1
-                    print(f"   🔍 Similar columns: '{c1}' ≈ '{c2}' (similarity: {similarity:.2f})")
+                    print(f"   Similar columns: '{c1}' ≈ '{c2}' (similarity: {similarity:.2f})")
     
     match_ratio = matches / len(norm_cols1)
     result = match_ratio >= threshold
-    print(f"   🔍 Column match ratio: {match_ratio:.2f} (threshold: {threshold}) = {'✅ MATCH' if result else '❌ NO MATCH'}")
+    print(f"Column match ratio: {match_ratio:.2f} (threshold: {threshold}) = {'MATCH' if result else 'NO MATCH'}")
     return result
 
 def looks_like_header(row):
@@ -1235,7 +1286,7 @@ async def extract_pdf_with_pdfplumber(pdf_file_path: str) -> list:
     try:
         with pdfplumber.open(pdf_file_path) as pdf:
             total_pages = len(pdf.pages)
-            print(f"   📑 PDF has {total_pages} pages")
+            print(f"PDF has {total_pages} pages")
             
             for page_num, page in enumerate(pdf.pages):
                 # Extract tables from current page with improved settings
@@ -1291,9 +1342,9 @@ async def extract_pdf_with_pdfplumber(pdf_file_path: str) -> list:
                                     if not df.empty:
                                         tables.append(df)
                                         header_info = "✓ Smart header" if has_smart_header else "⚡ Generic header"
-                                        print(f"   ✅ Page {page_num + 1}, Table {table_idx + 1}: {df.shape[0]} rows, {df.shape[1]} cols ({header_info})")
+                                        print(f"Page {page_num + 1}, Table {table_idx + 1}: {df.shape[0]} rows, {df.shape[1]} cols ({header_info})")
                             except Exception as df_error:
-                                print(f"   ⚠️ Failed to create DataFrame for page {page_num + 1}, table {table_idx + 1}: {df_error}")
+                                print(f"Failed to create DataFrame for page {page_num + 1}, table {table_idx + 1}: {df_error}")
         
         # Check for consistent headers across pages
         if header_candidates:
@@ -1302,11 +1353,11 @@ async def extract_pdf_with_pdfplumber(pdf_file_path: str) -> list:
             if header_counter:
                 most_common_header, frequency = header_counter.most_common(1)[0]
                 if frequency >= 2:
-                    print(f"   🔄 Found repeating header pattern across {frequency} tables: {list(most_common_header)[:3]}...")
+                    print(f"Found repeating header pattern across {frequency} tables: {list(most_common_header)[:3]}...")
         
         # If no tables found with default settings, try with more lenient settings
         if not tables:
-            print("📄 Retrying with more lenient table detection settings...")
+            print("Retrying with more lenient table detection settings...")
             with pdfplumber.open(pdf_file_path) as pdf:
                 for page_num, page in enumerate(pdf.pages):
                     # Try with more aggressive table detection
@@ -1332,19 +1383,19 @@ async def extract_pdf_with_pdfplumber(pdf_file_path: str) -> list:
                                     
                                     if not df.empty:
                                         tables.append(df)
-                                        print(f"   ✅ Page {page_num + 1}, Table {table_idx + 1}: {df.shape[0]} rows, {df.shape[1]} cols (fallback)")
+                                        print(f"Page {page_num + 1}, Table {table_idx + 1}: {df.shape[0]} rows, {df.shape[1]} cols (fallback)")
                                 except Exception as df_error:
-                                    print(f"   ⚠️ Fallback failed for page {page_num + 1}, table {table_idx + 1}: {df_error}")
+                                    print(f"Fallback failed for page {page_num + 1}, table {table_idx + 1}: {df_error}")
                                     
     except Exception as e:
-        print(f"❌ pdfplumber extraction failed for {pdf_file_path}: {e}")
+        print(f"pdfplumber extraction failed for {pdf_file_path}: {e}")
         
     return tables
 
 async def process_image_with_enhanced_ocr(image_bytes: bytes, filename: str, question_text: str, extracted_files_list: list = None, created_files: set = None) -> str:
     """Enhanced image processing with Gemini Pro for better text/data extraction"""
     try:
-        print(f"🖼️ Processing image: {filename}")
+        print(f"Processing image: {filename}")
         
         # Convert image to base64 for Gemini Pro
         base64_image = base64.b64encode(image_bytes).decode("utf-8")
@@ -1353,47 +1404,47 @@ async def process_image_with_enhanced_ocr(image_bytes: bytes, filename: str, que
         gemini_extracted_text = await extract_data_with_gemini_pro(base64_image, filename)
         
         if gemini_extracted_text and gemini_extracted_text.strip():
-            print(f"✅ Gemini Pro extracted content from image: {filename}")
+            print(f"Gemini Pro extracted content from image: {filename}")
             question_text += f"\n\nExtracted from image ({filename}) using Gemini Pro:\n{gemini_extracted_text}"
             
             # Check if extracted content contains structured data
             if extracted_files_list is not None:
                 if await detect_and_process_data_from_text(gemini_extracted_text, filename, extracted_files_list, created_files):
-                    print(f"📊 Structured data detected and processed from image: {filename}")
+                    print(f"Structured data detected and processed from image: {filename}")
             
             return question_text
         
         # Fallback to OCR if Gemini Pro fails or returns empty content
-        print("🔄 Gemini Pro failed or returned empty content, falling back to OCR API...")
+        print("Gemini Pro failed or returned empty content, falling back to OCR API...")
         
         ocr_extracted_text = await extract_text_with_ocr(base64_image, filename)
         
         if ocr_extracted_text and ocr_extracted_text.strip():
-            print(f"✅ OCR successfully extracted content from image: {filename}")
+            print(f"OCR successfully extracted content from image: {filename}")
             question_text += f"\n\nExtracted from image ({filename}) using OCR fallback:\n{ocr_extracted_text}"
             
             # Check if OCR extracted content contains structured data
             if extracted_files_list is not None:
                 if await detect_and_process_data_from_text(ocr_extracted_text, filename, extracted_files_list, created_files):
-                    print(f"📊 Structured data detected and processed from OCR text: {filename}")
+                    print(f"Structured data detected and processed from OCR text: {filename}")
             
             return question_text
         else:
-            print(f"❌ Both Gemini Pro and OCR failed to extract content from image: {filename}")
-            return question_text + f"\n\n❌ Failed to extract any content from image: {filename}"
+            print(f"Both Gemini Pro and OCR failed to extract content from image: {filename}")
+            return question_text + f"\n\n Failed to extract any content from image: {filename}"
                 
     except Exception as e:
-        print(f"❌ Error processing image {filename}: {e}")
+        print(f"Error processing image {filename}: {e}")
         
     return question_text
 
 async def extract_text_with_ocr(base64_image: str, filename: str) -> str:
     """Extract text from image using OCR API as fallback"""
     try:
-        print(f"🔍 Using OCR to extract text from image: {filename}")
+        print(f"Using OCR to extract text from image: {filename}")
         
         if not ocr_api_key:
-            print("⚠️ OCR_API_KEY not found")
+            print("OCR_API_KEY not found")
             return None
             
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
@@ -1419,32 +1470,32 @@ async def extract_text_with_ocr(base64_image: str, filename: str) -> str:
                     if parsed_results:
                         image_text = parsed_results[0].get('ParsedText', '').strip()
                         if image_text:
-                            print(f"✅ OCR successfully extracted text from {filename}")
+                            print(f"OCR successfully extracted text from {filename}")
                             return image_text
                         else:
-                            print("ℹ️ OCR completed but no text found")
+                            print("OCR completed but no text found")
                             return None
                     else:
-                        print("ℹ️ OCR completed but no results returned")
+                        print("OCR completed but no results returned")
                         return None
                 else:
-                    print(f"❌ OCR processing failed: {result.get('ErrorMessage', 'Unknown error')}")
+                    print(f"OCR processing failed: {result.get('ErrorMessage', 'Unknown error')}")
                     return None
             else:
-                print(f"❌ OCR API error: {response.status_code} - {response.text}")
+                print(f"OCR API error: {response.status_code} - {response.text}")
                 return None
                 
     except Exception as e:
-        print(f"❌ Error in OCR text extraction: {e}")
+        print(f"Error in OCR text extraction: {e}")
         return None
 
 async def extract_data_with_gemini_pro(base64_image: str, filename: str) -> str:
     """Use Gemini Pro to extract text or data from images with improved error handling"""
     try:
-        print(f"🤖 Using Gemini Pro to analyze image: {filename}")
+        print(f"Using Gemini Pro to analyze image: {filename}")
         
         if not gemini_api:
-            print("⚠️ Gemini API key not found")
+            print("Gemini API key not found")
             return None
             
         headers = {
@@ -1506,23 +1557,23 @@ async def extract_data_with_gemini_pro(base64_image: str, filename: str) -> str:
                         
                         # Check if Gemini found content
                         if extracted_text and extracted_text.strip() and "NO_CONTENT_FOUND" not in extracted_text:
-                            print(f"✅ Gemini Pro successfully analyzed image: {filename}")
+                            print(f"Gemini Pro successfully analyzed image: {filename}")
                             return extracted_text.strip()
                         else:
-                            print(f"ℹ️ Gemini Pro found no meaningful content in image: {filename}")
+                            print(f"Gemini Pro found no meaningful content in image: {filename}")
                             return None
                     else:
-                        print("⚠️ Gemini Pro response missing expected content structure")
+                        print("Gemini Pro response missing expected content structure")
                         return None
                 else:
-                    print("⚠️ Gemini Pro response missing candidates")
+                    print("Gemini Pro response missing candidates")
                     return None
             else:
-                print(f"❌ Gemini Pro API error: {response.status_code} - {response.text}")
+                print(f"Gemini Pro API error: {response.status_code} - {response.text}")
                 return None
                 
     except Exception as e:
-        print(f"❌ Error in Gemini Pro image analysis: {e}")
+        print(f"Error in Gemini Pro image analysis: {e}")
         return None
 
 async def detect_and_process_data_from_text(text_content: str, source_name: str, extracted_files_list: list = None, created_files: set = None) -> bool:
@@ -1559,7 +1610,7 @@ async def detect_and_process_data_from_text(text_content: str, source_name: str,
             has_numeric_data = True
         
         if has_tabular_data or has_numeric_data:
-            print(f"📊 Structured data detected in {source_name}")
+            print(f"Structured data detected in {source_name}")
             
             # Use data cleaning functions to process the data
             cleaned_data = await clean_and_structure_extracted_data(text_content, source_name)
@@ -1569,7 +1620,7 @@ async def detect_and_process_data_from_text(text_content: str, source_name: str,
                 csv_filename = f"extracted_data_{source_name.replace('.', '_').replace(' ', '_')}.csv"
                 cleaned_data.to_csv(csv_filename, index=False)
                 track_created_file(csv_filename, created_files)
-                print(f"💾 Saved extracted data to: {csv_filename}")
+                print(f"Saved extracted data to: {csv_filename}")
                 
                 # Add to data summary
                 await update_data_summary_with_extracted_data(csv_filename, cleaned_data, source_name, extracted_files_list, created_files)
@@ -1578,7 +1629,7 @@ async def detect_and_process_data_from_text(text_content: str, source_name: str,
         return False
         
     except Exception as e:
-        print(f"❌ Error detecting/processing data from text: {e}")
+        print(f"Error detecting/processing data from text: {e}")
         return False
 
 async def clean_and_structure_extracted_data(text_content: str, source_name: str) -> pd.DataFrame:
@@ -1668,11 +1719,11 @@ async def clean_and_structure_extracted_data(text_content: str, source_name: str
                 pass
         
         if df is not None and not df.empty:
-            print(f"📊 Successfully parsed data into DataFrame: {df.shape}")
+            print(f"Successfully parsed data into DataFrame: {df.shape}")
             
             # Handle duplicate column names which can cause issues
             if len(df.columns) != len(set(df.columns)):
-                print("⚠️ Warning: Duplicate column names detected, renaming...")
+                print("Warning: Duplicate column names detected, renaming...")
                 df.columns = pd.Index([f"{col}_{i}" if list(df.columns).count(col) > 1 else col 
                                      for i, col in enumerate(df.columns)])
             
@@ -1697,10 +1748,10 @@ async def clean_and_structure_extracted_data(text_content: str, source_name: str
                                 else:
                                     df[col] = scraper._clean_generic_numeric_column(column_data)
                             except Exception as clean_error:
-                                print(f"⚠️ Warning: Could not clean column '{col}': {clean_error}")
+                                print(f"Warning: Could not clean column '{col}': {clean_error}")
                                 pass  # Keep original if cleaning fails
                 except Exception as col_error:
-                    print(f"⚠️ Warning: Error processing column '{col}': {col_error}")
+                    print(f"Warning: Error processing column '{col}': {col_error}")
                     continue
             
             return df
@@ -1708,7 +1759,7 @@ async def clean_and_structure_extracted_data(text_content: str, source_name: str
         return pd.DataFrame()
         
     except Exception as e:
-        print(f"❌ Error cleaning extracted data: {e}")
+        print(f"Error cleaning extracted data: {e}")
         return pd.DataFrame()
 
 async def update_data_summary_with_extracted_data(csv_filename: str, dataframe: pd.DataFrame, source_name: str, extracted_files_list: list = None, created_files: set = None):
@@ -1736,10 +1787,10 @@ async def update_data_summary_with_extracted_data(csv_filename: str, dataframe: 
             json.dump(make_json_serializable(extracted_info), f, indent=2)
         
         track_created_file(extraction_info_file, created_files)
-        print(f"📋 Extraction info saved to: {extraction_info_file}")
+        print(f"Extraction info saved to: {extraction_info_file}")
         
     except Exception as e:
-        print(f"❌ Error updating data summary: {e}")
+        print(f"Error updating data summary: {e}")
 
 async def process_pdf_files(created_files: set = None) -> list:
     """Process all PDF files in current directory and extract tables, combining tables with same headers"""
@@ -1748,25 +1799,25 @@ async def process_pdf_files(created_files: set = None) -> list:
     # Find all PDF files in current directory
     pdf_files = glob.glob("*.pdf")
     if not pdf_files:
-        print("📄 No PDF files found in current directory")
+        print("No PDF files found in current directory")
         return pdf_data
     
-    print(f"📄 Found {len(pdf_files)} PDF files to process")
+    print(f"Found {len(pdf_files)} PDF files to process")
     
     all_raw_tables = []  # Store all raw tables
     
     # First pass: Extract ALL raw tables from ALL PDFs using enhanced extraction
-    print("🔄 Phase 1: Extracting raw tables from all PDFs...")
+    print("Phase 1: Extracting raw tables from all PDFs...")
     for i, pdf_file in enumerate(pdf_files):
         try:
-            print(f"📄 Processing PDF {i+1}/{len(pdf_files)}: {pdf_file}")
+            print(f"Processing PDF {i+1}/{len(pdf_files)}: {pdf_file}")
             
             # Try pdfplumber first (better table detection)
             tables = await extract_pdf_with_pdfplumber(pdf_file)
             
             # If pdfplumber didn't work well, fallback to tabula
             if not tables or len(tables) == 0:
-                print("📄 pdfplumber found no tables, trying tabula as fallback...")
+                print("pdfplumber found no tables, trying tabula as fallback...")
                 try:
                     tables = tabula.read_pdf(
                         pdf_file, 
@@ -1778,7 +1829,7 @@ async def process_pdf_files(created_files: set = None) -> list:
                     )
                     
                     if not tables or all(df.empty for df in tables):
-                        print("📄 Retrying tabula with stream method...")
+                        print("Retrying tabula with stream method...")
                         tables = tabula.read_pdf(
                             pdf_file, 
                             pages='all', 
@@ -1789,19 +1840,19 @@ async def process_pdf_files(created_files: set = None) -> list:
                         )
                         
                 except Exception as tabula_error:
-                    print(f"❌ Both pdfplumber and tabula failed for {pdf_file}: {tabula_error}")
+                    print(f"Both pdfplumber and tabula failed for {pdf_file}: {tabula_error}")
                     continue
             
             if not tables:
-                print(f"⚠️ No tables found in {pdf_file}")
+                print(f"No tables found in {pdf_file}")
                 continue
             
-            print(f"📊 Found {len(tables)} raw tables in {pdf_file}")
+            print(f"Found {len(tables)} raw tables in {pdf_file}")
             
             # Store all raw tables with metadata
             for j, raw_df in enumerate(tables):
                 if raw_df.empty:
-                    print(f"⚠️ Table {j+1} is empty, skipping")
+                    print(f"Table {j+1} is empty, skipping")
                     continue
                 
                 table_metadata = {
@@ -1815,32 +1866,32 @@ async def process_pdf_files(created_files: set = None) -> list:
                 }
                 
                 all_raw_tables.append(table_metadata)
-                print(f"✅ Stored raw table {j+1} from {pdf_file} ({raw_df.shape[0]} rows, {raw_df.shape[1]} cols)")
-                print(f"   📋 Columns: {list(raw_df.columns)}")
+                print(f"Stored raw table {j+1} from {pdf_file} ({raw_df.shape[0]} rows, {raw_df.shape[1]} cols)")
+                print(f"Columns: {list(raw_df.columns)}")
         
         except Exception as e:
-            print(f"❌ Failed to process PDF {pdf_file}: {e}")
+            print(f"Failed to process PDF {pdf_file}: {e}")
     
     if not all_raw_tables:
-        print("❌ No tables extracted from any PDF files")
+        print("No tables extracted from any PDF files")
         return pdf_data
     
-    print(f"📊 Phase 1 complete: {len(all_raw_tables)} raw tables extracted")
+    print(f"Phase 1 complete: {len(all_raw_tables)} raw tables extracted")
     
     # Second pass: Group raw tables by similar headers
-    print("\n🔄 Phase 2: Grouping tables with similar headers...")
+    print("\n Phase 2: Grouping tables with similar headers...")
     combined_data_groups = {}
     
     for table_meta in all_raw_tables:
         columns = table_meta["raw_columns"]
         
-        print(f"\n🔍 Analyzing table from {table_meta['source_pdf']} (table {table_meta['table_number']})")
-        print(f"   📋 Columns: {columns}")
+        print(f"\n Analyzing table from {table_meta['source_pdf']} (table {table_meta['table_number']})")
+        print(f"Columns: {columns}")
         
         # Find existing group with matching headers
         found_group = None
         for group_key, group_data in combined_data_groups.items():
-            print(f"   🔄 Comparing with group '{group_key}':")
+            print(f"Comparing with group '{group_key}':")
             if columns_match(columns, group_data["reference_columns"]):
                 found_group = group_key
                 break
@@ -1856,16 +1907,16 @@ async def process_pdf_files(created_files: set = None) -> list:
                 "reference_columns": columns,
                 "raw_tables": [table_meta]
             }
-            print(f"   🆕 Created new group '{group_name}'")
+            print(f"Created new group '{group_name}'")
     
-    print(f"\n📊 Phase 2 complete: {len(combined_data_groups)} group(s) created")
+    print(f"\nPhase 2 complete: {len(combined_data_groups)} group(s) created")
     for group_name, group_data in combined_data_groups.items():
-        print(f"   📁 {group_name}: {len(group_data['raw_tables'])} tables")
+        print(f"{group_name}: {len(group_data['raw_tables'])} tables")
         for table in group_data['raw_tables']:
             print(f"      - {table['source_pdf']} (table {table['table_number']})")
     
     # Third pass: Simply merge tables and save
-    print("\n🔄 Phase 3: Merging grouped tables and saving...")
+    print("\nPhase 3: Merging grouped tables and saving...")
     
     for group_name, group_data in combined_data_groups.items():
         raw_tables_in_group = group_data["raw_tables"]
@@ -1893,13 +1944,13 @@ async def process_pdf_files(created_files: set = None) -> list:
             combined_raw_dfs.append(raw_df)
             source_pdfs.append(table_meta["source_pdf"])
             total_estimated_rows += table_meta.get("estimated_rows", len(raw_df))
-            print(f"   ✅ Added {raw_df.shape[0]} rows from {table_meta['source_pdf']}")
+            print(f"Added {raw_df.shape[0]} rows from {table_meta['source_pdf']}")
         
         # Combine all raw DataFrames
         try:
-            print(f"   🔗 Merging {len(combined_raw_dfs)} raw tables...")
+            print(f"Merging {len(combined_raw_dfs)} raw tables...")
             merged_df = pd.concat(combined_raw_dfs, ignore_index=True)
-            print(f"   ✅ Merged into single table: {merged_df.shape[0]} rows, {merged_df.shape[1]} cols")
+            print(f"Merged into single table: {merged_df.shape[0]} rows, {merged_df.shape[1]} cols")
             
             # Create a meaningful filename
             if len(combined_data_groups) == 1:
@@ -1928,12 +1979,12 @@ async def process_pdf_files(created_files: set = None) -> list:
             }
             
             pdf_data.append(table_info)
-            print(f"   💾 Saved merged table as {csv_filename}")
-            print(f"   📊 Final: {merged_df.shape[0]} rows, {merged_df.shape[1]} columns")
-            print(f"   📋 Sources: {', '.join(set(source_pdfs))}")
+            print(f"Saved merged table as {csv_filename}")
+            print(f"Final: {merged_df.shape[0]} rows, {merged_df.shape[1]} columns")
+            print(f"Sources: {', '.join(set(source_pdfs))}")
             
         except Exception as merge_error:
-            print(f"❌ Error merging group {group_name}: {merge_error}")
+            print(f"Error merging group {group_name}: {merge_error}")
             # Fallback: save individual tables
             for idx, table_meta in enumerate(raw_tables_in_group):
                 raw_df = table_meta["raw_dataframe"]
@@ -1953,11 +2004,11 @@ async def process_pdf_files(created_files: set = None) -> list:
                 }
                 
                 pdf_data.append(table_info)
-                print(f"💾 Saved fallback table as {csv_filename}")
+                print(f"Saved fallback table as {csv_filename}")
     
     if pdf_data:
-        print(f"\n✅ Processing complete: Created {len(pdf_data)} output file(s)")
-        print(f"📊 Merged {len(all_raw_tables)} total tables from {len(pdf_files)} PDF files")
+        print(f"\n Processing complete: Created {len(pdf_data)} output file(s)")
+        print(f"Merged {len(all_raw_tables)} total tables from {len(pdf_files)} PDF files")
     
     return pdf_data
 
@@ -2122,7 +2173,7 @@ async def create_sql_summary_file(sql_info: dict, output_filename: str = None, c
         f.write(summary_text)
     
     track_created_file(output_filename, created_files)
-    print(f"📄 SQL summary saved to: {output_filename}")
+    print(f"SQL summary saved to: {output_filename}")
     return output_filename
 
 
@@ -2133,14 +2184,14 @@ async def process_excel_files(created_files: set = None) -> list:
     # Find all Excel files in current directory
     excel_files = glob.glob("*.xlsx") + glob.glob("*.xls") + glob.glob("*.xlsm") + glob.glob("*.xlsb")
     if not excel_files:
-        print("📊 No Excel files found in current directory")
+        print("No Excel files found in current directory")
         return excel_data
     
-    print(f"📊 Found {len(excel_files)} Excel files to process")
+    print(f"Found {len(excel_files)} Excel files to process")
     
     for i, excel_file in enumerate(excel_files):
         try:
-            print(f"📊 Processing Excel file {i+1}/{len(excel_files)}: {excel_file}")
+            print(f"Processing Excel file {i+1}/{len(excel_files)}: {excel_file}")
             
             # Determine the best engine based on file extension
             file_ext = os.path.splitext(excel_file)[1].lower()
@@ -2159,15 +2210,15 @@ async def process_excel_files(created_files: set = None) -> list:
                     sheet_names = xl_file.sheet_names
                     xl_file.close()
             except Exception as e:
-                print(f"   ❌ Cannot read Excel file structure: {e}")
-                print(f"   🔄 Trying alternative method...")
+                print(f"Cannot read Excel file structure: {e}")
+                print(f"Trying alternative method...")
                 try:
                     # Fallback: try reading with pandas default engine
                     xl_file = pd.ExcelFile(excel_file)
                     sheet_names = xl_file.sheet_names
                     xl_file.close()
                 except Exception as e2:
-                    print(f"   ❌ File appears to be corrupted or password protected: {e2}")
+                    print(f"File appears to be corrupted or password protected: {e2}")
                     continue
             
             workbook_info = {
@@ -2179,12 +2230,12 @@ async def process_excel_files(created_files: set = None) -> list:
                 "sheets_data": []
             }
             
-            print(f"📋 Found {len(sheet_names)} sheets: {sheet_names}")
+            print(f"Found {len(sheet_names)} sheets: {sheet_names}")
             
             # Process each sheet with enhanced error handling
             for sheet_idx, sheet_name in enumerate(sheet_names):
                 try:
-                    print(f"   📄 Processing sheet {sheet_idx+1}/{len(sheet_names)}: '{sheet_name}'")
+                    print(f"Processing sheet {sheet_idx+1}/{len(sheet_names)}: '{sheet_name}'")
                     
                     # Try multiple methods to read the sheet
                     sheet_df = None
@@ -2193,26 +2244,26 @@ async def process_excel_files(created_files: set = None) -> list:
                     try:
                         sheet_df = pd.read_excel(excel_file, sheet_name=sheet_name, engine=engine)
                     except Exception as e1:
-                        print(f"   ⚠️ Engine {engine} failed: {e1}")
+                        print(f"Engine {engine} failed: {e1}")
                         
                         # Method 2: Try alternative engine
                         alternative_engine = 'xlrd' if engine == 'openpyxl' else 'openpyxl'
                         try:
                             sheet_df = pd.read_excel(excel_file, sheet_name=sheet_name, engine=alternative_engine)
-                            print(f"   ✅ Alternative engine {alternative_engine} worked")
+                            print(f"Alternative engine {alternative_engine} worked")
                         except Exception as e2:
-                            print(f"   ⚠️ Alternative engine also failed: {e2}")
+                            print(f"Alternative engine also failed: {e2}")
                             
                             # Method 3: Try with no engine specified (pandas default)
                             try:
                                 sheet_df = pd.read_excel(excel_file, sheet_name=sheet_name)
-                                print(f"   ✅ Default pandas engine worked")
+                                print(f"Default pandas engine worked")
                             except Exception as e3:
-                                print(f"   ❌ All methods failed for sheet '{sheet_name}': {e3}")
+                                print(f"All methods failed for sheet '{sheet_name}': {e3}")
                                 continue
                     
                     if sheet_df is None or sheet_df.empty:
-                        print(f"   ⚠️ Sheet '{sheet_name}' is empty, skipping")
+                        print(f"Sheet '{sheet_name}' is empty, skipping")
                         continue
                     
                     # Enhanced data cleaning
@@ -2247,10 +2298,10 @@ async def process_excel_files(created_files: set = None) -> list:
                         )
                         if header_row_mask.any():
                             sheet_df = sheet_df[~header_row_mask]
-                            print(f"   🧹 Removed {header_row_mask.sum()} duplicate header rows")
+                            print(f"Removed {header_row_mask.sum()} duplicate header rows")
                     
                     if sheet_df.empty:
-                        print(f"   ⚠️ Sheet '{sheet_name}' has no data after cleaning, skipping")
+                        print(f"Sheet '{sheet_name}' has no data after cleaning, skipping")
                         continue
                     
                     # Intelligent data type inference and conversion
@@ -2312,15 +2363,15 @@ async def process_excel_files(created_files: set = None) -> list:
                     
                     workbook_info["sheets_data"].append(sheet_info)
                     
-                    print(f"   ✅ Sheet '{sheet_name}' saved as {csv_filename}")
-                    print(f"      📊 Size: {original_shape} → {sheet_df.shape}")
-                    print(f"      🔢 Numeric columns: {len(sheet_info['numeric_columns'])}")
-                    print(f"        Text columns: {len(sheet_info['text_columns'])}")
+                    print(f"Sheet '{sheet_name}' saved as {csv_filename}")
+                    print(f"Size: {original_shape} → {sheet_df.shape}")
+                    print(f"Numeric columns: {len(sheet_info['numeric_columns'])}")
+                    print(f"Text columns: {len(sheet_info['text_columns'])}")
                     
                 except Exception as sheet_error:
-                    print(f"   ❌ Error processing sheet '{sheet_name}': {sheet_error}")
-                    print(f"   🔄 Attempting basic sheet recovery...")
-                    
+                    print(f"Error processing sheet '{sheet_name}': {sheet_error}")
+                    print(f"Attempting basic sheet recovery...")
+                
                     # Try a very basic read as last resort
                     try:
                         basic_df = pd.read_excel(excel_file, sheet_name=sheet_name, header=None)
@@ -2328,9 +2379,9 @@ async def process_excel_files(created_files: set = None) -> list:
                             safe_sheet_name = re.sub(r'[^\w\-\.]', '', sheet_name)
                             basic_csv = f"basic_{safe_filename}_{safe_sheet_name}.csv"
                             basic_df.to_csv(basic_csv, index=False, encoding='utf-8')
-                            print(f"   🆘 Saved basic version as {basic_csv}")
+                            print(f"Saved basic version as {basic_csv}")
                     except Exception:
-                        print(f"   ❌ Sheet recovery also failed")
+                        print(f"Sheet recovery also failed")
                     continue
             
             if workbook_info["sheets_data"]:
@@ -2342,10 +2393,10 @@ async def process_excel_files(created_files: set = None) -> list:
             workbook.close()
             
         except Exception as e:
-            print(f"❌ Failed to process Excel file {excel_file}: {e}")
+            print(f"Failed to process Excel file {excel_file}: {e}")
     
     if excel_data:
-        print(f"\n✅ Excel processing complete: Processed {len(excel_data)} workbooks with {sum(len(wb['sheets_data']) for wb in excel_data)} total sheets")
+        print(f"\n Excel processing complete: Processed {len(excel_data)} workbooks with {sum(len(wb['sheets_data']) for wb in excel_data)} total sheets")
     
     return excel_data
 
@@ -2371,11 +2422,11 @@ async def create_excel_summary_file(workbook_info: dict, output_filename: str = 
     for i, sheet_name in enumerate(workbook_info['sheet_names'], 1):
         processed_sheet = next((s for s in workbook_info['sheets_data'] if s['sheet_name'] == sheet_name), None)
         if processed_sheet:
-            summary_content.append(f"{i}. {sheet_name} ✅")
+            summary_content.append(f"{i}. {sheet_name}")
             summary_content.append(f"   → {processed_sheet['csv_filename']}")
             summary_content.append(f"   → {processed_sheet['final_shape'][0]} rows × {processed_sheet['final_shape'][1]} columns")
         else:
-            summary_content.append(f"{i}. {sheet_name} ❌ (skipped - empty or error)")
+            summary_content.append(f"{i}. {sheet_name} (skipped - empty or error)")
     summary_content.append("")
     
     # Detailed sheet information
@@ -2411,7 +2462,7 @@ async def create_excel_summary_file(workbook_info: dict, output_filename: str = 
     safe_write(output_filename, summary_text)
     
     track_created_file(output_filename, created_files)
-    print(f"📄 Excel summary saved to: {output_filename}")
+    print(f"Excel summary saved to: {output_filename}")
     return output_filename
 
 
@@ -2424,7 +2475,7 @@ async def get_database_schemas(database_files: list, created_files: set = None) 
     try:
         conn.execute("INSTALL httpfs; LOAD httpfs;")
         conn.execute("INSTALL parquet; LOAD parquet;")
-        print("✅ DuckDB extensions loaded")
+        print("DuckDB extensions loaded")
     except Exception as e:
         print(f"Warning: Could not load DuckDB extensions: {e}")
     
@@ -2433,7 +2484,7 @@ async def get_database_schemas(database_files: list, created_files: set = None) 
             url = db_file["url"]
             format_type = db_file["format"]
             
-            print(f"📊 Getting schema for database {i+1}/{len(database_files)}: {url}")
+            print(f"Getting schema for database {i+1}/{len(database_files)}: {url}")
             
             # Handle SQL files differently - parse the SQL content
             if format_type == "sql" or ".sql" in url:
@@ -2492,9 +2543,9 @@ async def get_database_schemas(database_files: list, created_files: set = None) 
                     if created_files is not None:
                         created_files.add(os.path.normpath(summary_filename))
                     
-                    print(f"✅ SQL schema extracted: {sql_schema['total_tables']} tables, {len(all_columns)} total columns")
+                    print(f"SQL schema extracted: {sql_schema['total_tables']} tables, {len(all_columns)} total columns")
                 else:
-                    print(f"❌ Failed to parse SQL file: {sql_result['error']}")
+                    print(f"Failed to parse SQL file: {sql_result['error']}")
                 
                 continue  # Skip DuckDB processing for SQL files
             
@@ -2513,7 +2564,7 @@ async def get_database_schemas(database_files: list, created_files: set = None) 
                 base_select = f"SELECT * FROM {from_clause}"
                 schema_query = f"DESCRIBE SELECT * FROM {from_clause} LIMIT 0"
             else:
-                print(f"❌ Unsupported format: {format_type}")
+                print(f"Unsupported format: {format_type}")
                 continue
             
             # Get schema
@@ -2532,7 +2583,7 @@ async def get_database_schemas(database_files: list, created_files: set = None) 
                     # Convert to list[dict] keeping primitive types
                     sample_data = json.loads(sample_df.head(3).to_json(orient="records"))
             except Exception as sample_err:
-                print(f"⚠️ Could not fetch sample rows for {url}: {sample_err}")
+                print(f"Could not fetch sample rows for {url}: {sample_err}")
 
             database_info.append({
                 "filename": f"database_{i+1}",
@@ -2548,10 +2599,10 @@ async def get_database_schemas(database_files: list, created_files: set = None) 
                 "total_columns": len(schema_info["columns"])
             })
 
-            print(f"✅ Database schema extracted: {len(schema_info['columns'])} columns; sample_rows={len(sample_data)}")
+            print(f"Database schema extracted: {len(schema_info['columns'])} columns; sample_rows={len(sample_data)}")
             
         except Exception as e:
-            print(f"❌ Failed to get schema for {db_file['url']}: {e}")
+            print(f"Failed to get schema for {db_file['url']}: {e}")
     
     conn.close()
     return database_info
@@ -2673,9 +2724,9 @@ async def aianalyst(request: Request):
         if hasattr(field_value, 'filename') and field_value.filename:
             uploaded_files.append(field_value)
     
-    print(f"📁 Received {len(uploaded_files)} files with any field names:")
+    print(f"Received {len(uploaded_files)} files with any field names:")
     for file in uploaded_files:
-        print(f"  📄 {file.filename} (field: {[k for k, v in form.items() if v == file][0]})")
+        print(f"{file.filename} (field: {[k for k, v in form.items() if v == file][0]})")
  
     time_start = time.time()
     # Track files created during this request
@@ -2723,27 +2774,27 @@ async def aianalyst(request: Request):
             elif filename_lower.endswith(('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tar.xz', '.zip', '.jar')):
                 archive_files.append(file)  # Collect all archive files
     
-    print(f"📁 File categorization complete:")
-    if questions_file_upload: print(f"  📝 Questions: {questions_file_upload.filename}")
-    if image: print(f"  🖼️ Image: {image.filename}")
-    if pdf: print(f"  📄 PDF: {pdf.filename}")
-    if csv_file: print(f"  📊 CSV: {csv_file.filename}")
-    if html_file: print(f"  🌐 HTML: {html_file.filename}")
-    if json_file: print(f"  🗂️ JSON: {json_file.filename}")
-    if sql_file: print(f"  🗄️ SQL: {sql_file.filename}")
-    if archive_files: print(f"  📦 Archives: {[f.filename for f in archive_files]}")
+    print(f"File categorization complete:")
+    if questions_file_upload: print(f"Questions: {questions_file_upload.filename}")
+    if image: print(f"Image: {image.filename}")
+    if pdf: print(f"PDF: {pdf.filename}")
+    if csv_file: print(f"CSV: {csv_file.filename}")
+    if html_file: print(f"HTML: {html_file.filename}")
+    if json_file: print(f"JSON: {json_file.filename}")
+    if sql_file: print(f"SQL: {sql_file.filename}")
+    if archive_files: print(f"Archives: {[f.filename for f in archive_files]}")
     
     # Handle questions text file
     question_text = ""
     if questions_file_upload:
         content = await questions_file_upload.read()
         question_text = content.decode("utf-8")
-        print(f"📝 Questions loaded from file: {questions_file_upload.filename}")
+        print(f"Questions loaded from file: {questions_file_upload.filename}")
         
         # Check if the text file contains structured data that should be processed
-        print("🔍 Checking text content for structured data...")
+        print("Checking text content for structured data...")
         if await detect_and_process_data_from_text(question_text, questions_file_upload.filename, extracted_data_files_list, created_files):
-            print(f"📊 Structured data detected and processed from text file: {questions_file_upload.filename}")
+            print(f"Structured data detected and processed from text file: {questions_file_upload.filename}")
     else:
         question_text = "No questions provided"
 
@@ -2754,7 +2805,7 @@ async def aianalyst(request: Request):
             image_bytes = await image.read()
             question_text = await process_image_with_enhanced_ocr(image_bytes, image.filename, question_text, extracted_data_files_list, created_files)
         except Exception as e:
-            print(f"❌ Error extracting text from image: {e}")
+            print(f"Error extracting text from image: {e}")
 
     # Handle archive files (TAR, ZIP) - extract and route contents to appropriate processors
     extracted_from_archives = {
@@ -2789,13 +2840,13 @@ async def aianalyst(request: Request):
                     with open(txt_file_path, 'r', encoding='utf-8', errors='replace') as f:
                         extracted_text = f.read()
                         question_text += f"\n\nExtracted from archive ({os.path.basename(txt_file_path)}):\n{extracted_text}"
-                        print(f"📝 Added text from archive: {os.path.basename(txt_file_path)}")
+                        print(f"Added text from archive: {os.path.basename(txt_file_path)}")
                         
                         # Check if the extracted text contains structured data
                         if await detect_and_process_data_from_text(extracted_text, os.path.basename(txt_file_path), extracted_data_files_list, created_files):
-                            print(f"📊 Structured data detected and processed from archive text: {os.path.basename(txt_file_path)}")
+                            print(f"Structured data detected and processed from archive text: {os.path.basename(txt_file_path)}")
                 except Exception as e:
-                    print(f"⚠️ Failed to read extracted text file {txt_file_path}: {e}")
+                    print(f"Failed to read extracted text file {txt_file_path}: {e}")
             
             # Process extracted images for OCR
             # Process extracted images with enhanced OCR
@@ -2808,19 +2859,19 @@ async def aianalyst(request: Request):
                     question_text = await process_image_with_enhanced_ocr(image_bytes, f"archive_{filename}", question_text, extracted_data_files_list, created_files)
                     
                 except Exception as e:
-                    print(f"❌ Error processing extracted image {img_file_path}: {e}")
+                    print(f"Error processing extracted image {img_file_path}: {e}")
                     
         except Exception as e:
-            print(f"❌ Error processing archive files: {e}")
+            print(f"Error processing archive files: {e}")
         finally:
             # Ensure temp directory cleanup even if processing fails
             if os.path.exists(temp_dir):
                 try:
                     shutil.rmtree(temp_dir)
                     created_files.discard(temp_dir)  # Remove from tracking since we cleaned it
-                    print(f"🧹 Cleaned up temporary archive directory: {temp_dir}")
+                    print(f"Cleaned up temporary archive directory: {temp_dir}")
                 except Exception as cleanup_error:
-                    print(f"⚠️ Failed to cleanup temp directory {temp_dir}: {cleanup_error}")
+                    print(f"Failed to cleanup temp directory {temp_dir}: {cleanup_error}")
 
     # Step 3: Handle provided CSV file
     # EARLY TASK BREAKDOWN (user request: generate first before other heavy steps)
@@ -2870,16 +2921,16 @@ async def aianalyst(request: Request):
                 "formatting_applied": formatting_results
             }
             
-            print(f"📝 Provided CSV processed: {cleaned_df.shape} rows, saved as ProvidedCSV.csv")
+            print(f"Provided CSV processed: {cleaned_df.shape} rows, saved as ProvidedCSV.csv")
             
         except Exception as e:
-            print(f"❌ Error processing provided CSV: {e}")
+            print(f"Error processing provided CSV: {e}")
 
     # Process extracted CSV files from archives
     extracted_csv_data = []
     for i, csv_file_path in enumerate(extracted_from_archives['csv_files']):
         try:
-            print(f"📊 Processing extracted CSV {i+1}: {os.path.basename(csv_file_path)}")
+            print(f"Processing extracted CSV {i+1}: {os.path.basename(csv_file_path)}")
             csv_df = pd.read_csv(csv_file_path, encoding='utf-8', errors='replace')
             
             # Clean the CSV
@@ -2902,15 +2953,15 @@ async def aianalyst(request: Request):
             }
             
             extracted_csv_data.append(csv_info)
-            print(f"📝 Extracted CSV processed: {cleaned_df.shape} rows, saved as {output_name}")
+            print(f"Extracted CSV processed: {cleaned_df.shape} rows, saved as {output_name}")
             
         except Exception as e:
-            print(f"❌ Error processing extracted CSV {csv_file_path}: {e}")
+            print(f"Error processing extracted CSV {csv_file_path}: {e}")
 
     # Handle provided HTML file (convert table to CSV via existing extraction pipeline)
     if html_file:
         try:
-            print("🌐 Processing uploaded HTML file...")
+            print("Processing uploaded HTML file...")
             html_bytes = await html_file.read()
             html_text = html_bytes.decode("utf-8", errors="replace")
             sourcer = data_scrape.ImprovedWebScraper()
@@ -2929,17 +2980,17 @@ async def aianalyst(request: Request):
                     "description": f"User-provided HTML file: {html_file.filename} (table extracted, cleaned & formatted)",
                     "formatting_applied": formatting_html
                 }
-                print(f"📝 Provided HTML processed: {cleaned_html_df.shape} saved as {html_csv_name}")
+                print(f"Provided HTML processed: {cleaned_html_df.shape} saved as {html_csv_name}")
             else:
-                print("⚠️ No table extracted from provided HTML")
+                print("No table extracted from provided HTML")
         except Exception as e:
-            print(f"❌ Error processing provided HTML: {e}")
+            print(f"Error processing provided HTML: {e}")
 
     # Process extracted HTML files from archives
     extracted_html_data = []
     for i, html_file_path in enumerate(extracted_from_archives['html_files']):
         try:
-            print(f"🌐 Processing extracted HTML {i+1}: {os.path.basename(html_file_path)}")
+            print(f"Processing extracted HTML {i+1}: {os.path.basename(html_file_path)}")
             with open(html_file_path, 'r', encoding='utf-8', errors='replace') as f:
                 html_text = f.read()
             
@@ -2962,22 +3013,22 @@ async def aianalyst(request: Request):
                     "source": "archive_extraction"
                 }
                 extracted_html_data.append(html_info)
-                print(f"📝 Extracted HTML processed: {cleaned_html_df.shape} saved as {output_name}")
+                print(f"Extracted HTML processed: {cleaned_html_df.shape} saved as {output_name}")
             else:
-                print(f"⚠️ No table extracted from {html_file_path}")
+                print(f"No table extracted from {html_file_path}")
         except Exception as e:
-            print(f"❌ Error processing extracted HTML {html_file_path}: {e}")
+            print(f"Error processing extracted HTML {html_file_path}: {e}")
 
     # Handle provided JSON file
     if json_file:
         try:
-            print("🗂️ Processing uploaded JSON file...")
+            print("Processing uploaded JSON file...")
             json_bytes = await json_file.read()
             json_text = json_bytes.decode("utf-8", errors="replace")
             try:
                 parsed = json.loads(json_text)
             except Exception as je:
-                print(f"❌ JSON parse error: {je}")
+                print(f"JSON parse error: {je}")
                 parsed = None
             df_json = None
             if isinstance(parsed, list):
@@ -3020,24 +3071,24 @@ async def aianalyst(request: Request):
                     "description": f"User-provided JSON file: {json_file.filename} (converted, cleaned & formatted)",
                     "formatting_applied": formatting_json
                 }
-                print(f"📝 Provided JSON processed: {cleaned_json_df.shape} saved as {json_csv_name}")
+                print(f"Provided JSON processed: {cleaned_json_df.shape} saved as {json_csv_name}")
             else:
-                print("⚠️ Could not construct DataFrame from JSON content")
+                print("Could not construct DataFrame from JSON content")
         except Exception as e:
-            print(f"❌ Error processing provided JSON: {e}")
+            print(f"Error processing provided JSON: {e}")
 
     # Process extracted JSON files from archives
     extracted_json_data = []
     for i, json_file_path in enumerate(extracted_from_archives['json_files']):
         try:
-            print(f"🗂️ Processing extracted JSON {i+1}: {os.path.basename(json_file_path)}")
+            print(f"Processing extracted JSON {i+1}: {os.path.basename(json_file_path)}")
             with open(json_file_path, 'r', encoding='utf-8', errors='replace') as f:
                 json_text = f.read()
             
             try:
                 parsed = json.loads(json_text)
             except Exception as je:
-                print(f"❌ JSON parse error for {json_file_path}: {je}")
+                print(f"JSON parse error for {json_file_path}: {je}")
                 continue
                 
             df_json = None
@@ -3084,17 +3135,17 @@ async def aianalyst(request: Request):
                     "source": "archive_extraction"
                 }
                 extracted_json_data.append(json_info)
-                print(f"📝 Extracted JSON processed: {cleaned_json_df.shape} saved as {output_name}")
+                print(f"Extracted JSON processed: {cleaned_json_df.shape} saved as {output_name}")
             else:
-                print(f"⚠️ Could not construct DataFrame from extracted JSON {json_file_path}")
+                print(f"Could not construct DataFrame from extracted JSON {json_file_path}")
         except Exception as e:
-            print(f"❌ Error processing extracted JSON {json_file_path}: {e}")
+            print(f"Error processing extracted JSON {json_file_path}: {e}")
 
     # Handle provided SQL file
     provided_sql_info = None
     if sql_file:
         try:
-            print("🗄️ Processing uploaded SQL file...")
+            print("Processing uploaded SQL file...")
             sql_content = await sql_file.read()
             sql_text = sql_content.decode("utf-8", errors="replace")
             
@@ -3132,9 +3183,9 @@ async def aianalyst(request: Request):
                     "info": provided_sql_info
                 })
                 
-                print(f"📝 Provided SQL processed: {sql_analysis['schema']['total_tables']} tables found, saved as {sql_filename}")
+                print(f"Provided SQL processed: {sql_analysis['schema']['total_tables']} tables found, saved as {sql_filename}")
             else:
-                print(f"⚠️ Error analyzing SQL schema: {sql_analysis['error']}")
+                print(f"Error analyzing SQL schema: {sql_analysis['error']}")
                 provided_sql_info = {
                     "filename": sql_filename,
                     "description": f"User-provided SQL file: {sql_file.filename} (schema analysis failed)",
@@ -3142,13 +3193,13 @@ async def aianalyst(request: Request):
                 }
                 
         except Exception as e:
-            print(f"❌ Error processing provided SQL: {e}")
+            print(f"Error processing provided SQL: {e}")
 
     # Process extracted SQL files from archives
     extracted_sql_data = []
     for i, sql_file_path in enumerate(extracted_from_archives.get('sql_files', [])):
         try:
-            print(f"🗄️ Processing extracted SQL {i+1}: {os.path.basename(sql_file_path)}")
+            print(f"Processing extracted SQL {i+1}: {os.path.basename(sql_file_path)}")
             
             # Copy to workspace with a proper name
             output_sql_name = f"ExtractedSQL_{i+1}_{os.path.basename(sql_file_path)}"
@@ -3190,9 +3241,9 @@ async def aianalyst(request: Request):
                     "info": sql_info
                 })
                 
-                print(f"📝 Extracted SQL processed: {sql_analysis['schema']['total_tables']} tables found, saved as {output_sql_name}")
+                print(f"Extracted SQL processed: {sql_analysis['schema']['total_tables']} tables found, saved as {output_sql_name}")
             else:
-                print(f"⚠️ Error analyzing extracted SQL schema {sql_file_path}: {sql_analysis['error']}")
+                print(f"Error analyzing extracted SQL schema {sql_file_path}: {sql_analysis['error']}")
                 sql_info = {
                     "filename": output_sql_name,
                     "description": f"SQL extracted from archive: {os.path.basename(sql_file_path)} (schema analysis failed)",
@@ -3202,13 +3253,13 @@ async def aianalyst(request: Request):
                 extracted_sql_data.append(sql_info)
                 
         except Exception as e:
-            print(f"❌ Error processing extracted SQL {sql_file_path}: {e}")
+            print(f"Error processing extracted SQL {sql_file_path}: {e}")
 
     # Process extracted Excel files from archives
     extracted_excel_data = []
     for i, excel_file_path in enumerate(extracted_from_archives.get('excel_files', [])):
         try:
-            print(f"📊 Processing extracted Excel {i+1}: {os.path.basename(excel_file_path)}")
+            print(f"Processing extracted Excel {i+1}: {os.path.basename(excel_file_path)}")
             
             # Copy to workspace with a proper name
             output_excel_name = f"ExtractedExcel_{i+1}_{os.path.basename(excel_file_path)}"
@@ -3227,18 +3278,18 @@ async def aianalyst(request: Request):
                     "sheets_data": []
                 }
                 
-                print(f"📋 Found {len(workbook.sheetnames)} sheets: {workbook.sheetnames}")
+                print(f"Found {len(workbook.sheetnames)} sheets: {workbook.sheetnames}")
                 
                 # Process each sheet
                 for sheet_idx, sheet_name in enumerate(workbook.sheetnames):
                     try:
-                        print(f"   📄 Processing sheet {sheet_idx+1}/{len(workbook.sheetnames)}: '{sheet_name}'")
+                        print(f"Processing sheet {sheet_idx+1}/{len(workbook.sheetnames)}: '{sheet_name}'")
                         
                         # Read sheet data using pandas
                         sheet_df = pd.read_excel(output_excel_name, sheet_name=sheet_name, engine='openpyxl')
                         
                         if sheet_df.empty:
-                            print(f"   ⚠️ Sheet '{sheet_name}' is empty, skipping")
+                            print(f"Sheet '{sheet_name}' is empty, skipping")
                             continue
                         
                         # Clean column names and remove empty rows/columns
@@ -3246,7 +3297,7 @@ async def aianalyst(request: Request):
                         sheet_df = sheet_df.dropna(axis=0, how='all').dropna(axis=1, how='all')
                         
                         if sheet_df.empty:
-                            print(f"   ⚠️ Sheet '{sheet_name}' has no data after cleaning, skipping")
+                            print(f"Sheet '{sheet_name}' has no data after cleaning, skipping")
                             continue
                         
                         # Generate CSV filename for this sheet
@@ -3272,10 +3323,10 @@ async def aianalyst(request: Request):
                         
                         workbook_info["sheets_data"].append(sheet_info)
                         
-                        print(f"   ✅ Sheet '{sheet_name}' saved as {csv_filename} ({sheet_df.shape[0]} rows, {sheet_df.shape[1]} cols)")
+                        print(f"Sheet '{sheet_name}' saved as {csv_filename} ({sheet_df.shape[0]} rows, {sheet_df.shape[1]} cols)")
                         
                     except Exception as sheet_error:
-                        print(f"   ❌ Error processing sheet '{sheet_name}': {sheet_error}")
+                        print(f"Error processing sheet '{sheet_name}': {sheet_error}")
                         continue
                 
                 workbook.close()
@@ -3306,12 +3357,12 @@ async def aianalyst(request: Request):
                         "info": excel_info
                     })
                     
-                    print(f"📊 Extracted Excel processed: {len(workbook_info['sheets_data'])} sheets, saved as {output_excel_name}")
+                    print(f"Extracted Excel processed: {len(workbook_info['sheets_data'])} sheets, saved as {output_excel_name}")
                 else:
-                    print(f"⚠️ No processable sheets found in extracted Excel {excel_file_path}")
+                    print(f"No processable sheets found in extracted Excel {excel_file_path}")
                     
             except Exception as excel_error:
-                print(f"❌ Error processing extracted Excel workbook {excel_file_path}: {excel_error}")
+                print(f"Error processing extracted Excel workbook {excel_file_path}: {excel_error}")
                 excel_info = {
                     "filename": output_excel_name,
                     "description": f"Excel extracted from archive: {os.path.basename(excel_file_path)} (processing failed)",
@@ -3321,14 +3372,14 @@ async def aianalyst(request: Request):
                 extracted_excel_data.append(excel_info)
                 
         except Exception as e:
-            print(f"❌ Error processing extracted Excel {excel_file_path}: {e}")
+            print(f"Error processing extracted Excel {excel_file_path}: {e}")
 
     # Step 3.5: Handle provided PDF file
     # Step 3.5: Handle provided PDF file (enhanced)
     uploaded_pdf_data = []
     if pdf:
         try:
-            print("📄 Processing uploaded PDF file...")
+            print("Processing uploaded PDF file...")
             pdf_content = await pdf.read()
             
             # Save uploaded PDF temporarily
@@ -3337,13 +3388,13 @@ async def aianalyst(request: Request):
                 f.write(pdf_content)
             created_files.add(os.path.normpath(temp_pdf_filename))
             
-            print(f"📄 Saved uploaded PDF as {temp_pdf_filename}")
+            print(f"Saved uploaded PDF as {temp_pdf_filename}")
 
             # Try pdfplumber first, then tabula as fallback
             tables = await extract_pdf_with_pdfplumber(temp_pdf_filename)
             
             if not tables:
-                print("📄 pdfplumber found no tables, trying tabula...")
+                print("pdfplumber found no tables, trying tabula...")
                 try:
                     tables = tabula.read_pdf(
                         temp_pdf_filename,
@@ -3354,7 +3405,7 @@ async def aianalyst(request: Request):
                         silent=True
                     )
                     if not tables or all(df.empty for df in tables):
-                        print("📄 Retrying with stream method...")
+                        print("Retrying with stream method...")
                         tables = tabula.read_pdf(
                             temp_pdf_filename,
                             pages='all',
@@ -3364,17 +3415,17 @@ async def aianalyst(request: Request):
                             silent=True
                         )
                 except Exception as tabula_error:
-                    print(f"❌ Both extraction methods failed for uploaded PDF: {tabula_error}")
+                    print(f"Both extraction methods failed for uploaded PDF: {tabula_error}")
                     tables = []
 
             if not tables:
-                print("⚠️ No tables found in uploaded PDF")
+                print("No tables found in uploaded PDF")
             else:
-                print(f"📊 Found {len(tables)} tables in uploaded PDF – grouping by header before saving")
+                print(f"Found {len(tables)} tables in uploaded PDF – grouping by header before saving")
                 raw_tables = []
                 for j, raw_df in enumerate(tables):
                     if raw_df.empty:
-                        print(f"⏭️ Skipping empty table {j+1}")
+                        print(f"Skipping empty table {j+1}")
                         continue
                     raw_tables.append({
                         "dataframe": raw_df,
@@ -3396,7 +3447,7 @@ async def aianalyst(request: Request):
                             "reference_columns": tbl["columns"],
                             "tables": [tbl]
                         })
-                print(f"📦 Created {len(groups)} header group(s) from uploaded PDF")
+                print(f"Created {len(groups)} header group(s) from uploaded PDF")
 
                 sourcer = data_scrape.ImprovedWebScraper()
                 single_group = len(groups) == 1
@@ -3404,12 +3455,12 @@ async def aianalyst(request: Request):
 
                 for g_idx, grp in enumerate(groups, start=1):
                     merged_df = pd.concat([t["dataframe"].copy() for t in grp["tables"]], ignore_index=True)
-                    print(f"🔗 Group {g_idx}: merged {len(grp['tables'])} tables into {merged_df.shape[0]} rows")
+                    print(f"Group {g_idx}: merged {len(grp['tables'])} tables into {merged_df.shape[0]} rows")
                     
                     try:
                         cleaned_df, formatting_results = await sourcer.numeric_formatter.format_dataframe_numerics(merged_df)
                     except Exception as fmt_err:
-                        print(f"⚠️ Numeric formatting failed for group {g_idx}: {fmt_err}; using raw merged data")
+                        print(f"Numeric formatting failed for group {g_idx}: {fmt_err}; using raw merged data")
                         cleaned_df = merged_df
                         formatting_results = {}
 
@@ -3436,22 +3487,22 @@ async def aianalyst(request: Request):
                         "formatting_applied": formatting_results
                     }
                     uploaded_pdf_data.append(table_info)
-                    print(f"💾 Saved merged group {g_idx} as {csv_filename}")
+                    print(f"Saved merged group {g_idx} as {csv_filename}")
         except Exception as e:
-            print(f"❌ Error processing uploaded PDF: {e}")
+            print(f"Error processing uploaded PDF: {e}")
 
     # Process extracted PDF files from archives
     # Process extracted PDF files from archives
     extracted_pdf_data = []
     for i, pdf_file_path in enumerate(extracted_from_archives['pdf_files']):
         try:
-            print(f"📄 Processing extracted PDF {i+1}: {os.path.basename(pdf_file_path)}")
+            print(f"Processing extracted PDF {i+1}: {os.path.basename(pdf_file_path)}")
             
             # Try pdfplumber first, then tabula as fallback
             tables = await extract_pdf_with_pdfplumber(pdf_file_path)
             
             if not tables:
-                print(f"📄 pdfplumber found no tables, trying tabula for {os.path.basename(pdf_file_path)}...")
+                print(f"pdfplumber found no tables, trying tabula for {os.path.basename(pdf_file_path)}...")
                 try:
                     tables = tabula.read_pdf(
                         pdf_file_path,
@@ -3462,7 +3513,7 @@ async def aianalyst(request: Request):
                         silent=True
                     )
                     if not tables or all(df.empty for df in tables):
-                        print(f"📄 Retrying with stream method for {os.path.basename(pdf_file_path)}...")
+                        print(f"Retrying with stream method for {os.path.basename(pdf_file_path)}...")
                         tables = tabula.read_pdf(
                             pdf_file_path,
                             pages='all',
@@ -3472,14 +3523,14 @@ async def aianalyst(request: Request):
                             silent=True
                         )
                 except Exception as tabula_error:
-                    print(f"❌ Both extraction methods failed for {pdf_file_path}: {tabula_error}")
+                    print(f"Both extraction methods failed for {pdf_file_path}: {tabula_error}")
                     continue
 
             if not tables:
-                print(f"⚠️ No tables found in extracted PDF {os.path.basename(pdf_file_path)}")
+                print(f"No tables found in extracted PDF {os.path.basename(pdf_file_path)}")
                 continue
                 
-            print(f"📊 Found {len(tables)} tables in extracted PDF – processing...")
+            print(f"Found {len(tables)} tables in extracted PDF – processing...")
             
             # Process each table
             base_name = os.path.splitext(os.path.basename(pdf_file_path))[0]
@@ -3492,7 +3543,7 @@ async def aianalyst(request: Request):
                 try:
                     cleaned_df, formatting_results = await sourcer.numeric_formatter.format_dataframe_numerics(raw_df)
                 except Exception as fmt_err:
-                    print(f"⚠️ Numeric formatting failed for table {j+1}: {fmt_err}; using raw data")
+                    print(f"Numeric formatting failed for table {j+1}: {fmt_err}; using raw data")
                     cleaned_df = raw_df
                     formatting_results = {}
 
@@ -3513,13 +3564,13 @@ async def aianalyst(request: Request):
                     "extraction_method": "pdfplumber with tabula fallback"
                 }
                 extracted_pdf_data.append(table_info)
-                print(f"💾 Saved extracted PDF table as {csv_filename}")
+                print(f"Saved extracted PDF table as {csv_filename}")
                 
         except Exception as e:
-            print(f"❌ Error processing extracted PDF {pdf_file_path}: {e}")
+            print(f"Error processing extracted PDF {pdf_file_path}: {e}")
 
     # Step 4: Extract all URLs and database files from question
-    print("🔍 Extracting all data sources from question...")
+    print("Extracting all data sources from question...")
     
     # Build context about uploaded files
     uploaded_files_context = []
@@ -3538,8 +3589,8 @@ async def aianalyst(request: Request):
     
     extracted_sources = await extract_all_urls_and_databases(question_text, uploaded_files_context)
     
-    print(f"📊 Found {len(extracted_sources.get('scrape_urls', []))} URLs to scrape")
-    print(f"📊 Found {len(extracted_sources.get('database_files', []))} database files")
+    print(f"Found {len(extracted_sources.get('scrape_urls', []))} URLs to scrape")
+    print(f"Found {len(extracted_sources.get('database_files', []))} database files")
 
     # Step 5: Scrape all URLs and save as CSV files
     scraped_data = []
@@ -3551,7 +3602,7 @@ async def aianalyst(request: Request):
                 created_files.add(os.path.normpath(fn))
 
     # Step 5.5: Process local PDF files (already merges inside helper)
-    print("📄 Processing local PDF files...")
+    print("Processing local PDF files...")
     local_pdf_data = await process_pdf_files(created_files)
     for item in local_pdf_data:
         fn = item.get("filename")
@@ -3559,7 +3610,7 @@ async def aianalyst(request: Request):
             created_files.add(os.path.normpath(fn))
 
     # Step 5.6: Process local Excel files
-    print("📊 Processing local Excel files...")
+    print("Processing local Excel files...")
     local_excel_data = await process_excel_files(created_files)
     excel_csv_files = []
     for workbook_info in local_excel_data:
@@ -3579,13 +3630,13 @@ async def aianalyst(request: Request):
     pdf_data = uploaded_pdf_data + local_pdf_data + extracted_pdf_data
     
     if pdf_data:
-        print(f"📄 Total extracted tables: {len(pdf_data)} ({len(uploaded_pdf_data)} from uploaded PDF, {len(local_pdf_data)} from local PDFs, {len(extracted_pdf_data)} from archive extraction)")
+        print(f"Total extracted tables: {len(pdf_data)} ({len(uploaded_pdf_data)} from uploaded PDF, {len(local_pdf_data)} from local PDFs, {len(extracted_pdf_data)} from archive extraction)")
     elif uploaded_pdf_data:
-        print(f"📄 Extracted {len(uploaded_pdf_data)} tables from uploaded PDF")
+        print(f"Extracted {len(uploaded_pdf_data)} tables from uploaded PDF")
     elif local_pdf_data:
-        print(f"📄 Extracted {len(local_pdf_data)} tables from local PDF files")
+        print(f"Extracted {len(local_pdf_data)} tables from local PDF files")
     elif extracted_pdf_data:
-        print(f"📄 Extracted {len(extracted_pdf_data)} tables from archive extraction")
+        print(f"Extracted {len(extracted_pdf_data)} tables from archive extraction")
 
     # Step 6: Get database schemas and sample data
     database_info = []
@@ -3645,7 +3696,7 @@ async def aianalyst(request: Request):
         if filename.endswith('.sql'):
             prefixed_sql = f"ProvidedSQL_{filename}"
             if os.path.exists(prefixed_sql):
-                print(f"📋 Found uploaded SQL file: {prefixed_sql} (referenced as {filename})")
+                print(f"Found uploaded SQL file: {prefixed_sql} (referenced as {filename})")
                 return prefixed_sql
         
         # Check for other common prefixes used for uploaded files
@@ -3653,7 +3704,7 @@ async def aianalyst(request: Request):
         for prefix in common_prefixes:
             prefixed_file = f"{prefix}{filename}"
             if os.path.exists(prefixed_file):
-                print(f"📋 Found uploaded file: {prefixed_file} (referenced as {filename})")
+                print(f"Found uploaded file: {prefixed_file} (referenced as {filename})")
                 return prefixed_file
         
         return None
@@ -3672,11 +3723,11 @@ async def aianalyst(request: Request):
                 if actual_file:
                     database_files_to_process.append({"url": actual_file, "format": fmt, "description": db.get("description", f"Database file ({fmt})")})
                 else:
-                    print(f"⏭️ Skipping nonexistent local database file: {url}")
+                    print(f"Skipping nonexistent local database file: {url}")
         except Exception:
-            print(f"⏭️ Skipping invalid database file entry: {db}")
+            print(f"Skipping invalid database file entry: {db}")
     if database_files_to_process:
-        print(f"📊 Will process {len(database_files_to_process)} database files for schema extraction")
+        print(f"Will process {len(database_files_to_process)} database files for schema extraction")
         database_info = await get_database_schemas(database_files_to_process, created_files)
 
     # Step 7: Create comprehensive data summary
@@ -3701,7 +3752,7 @@ async def aianalyst(request: Request):
         json.dump(make_json_serializable(data_summary), f, indent=2)
     created_files.add(os.path.normpath("data_summary.json"))
 
-    print(f"📋 Data Summary: {data_summary['total_sources']} total sources")
+    print(f"Data Summary: {data_summary['total_sources']} total sources")
 
     # Step 8: Generate final code based on all data sources
     # Use unified instructions that handle all source types
@@ -3720,23 +3771,71 @@ async def aianalyst(request: Request):
     # horizon_response = await ping_grok(context, "You are a great Python code developer.JUST GIVE CODE NO EXPLANATIONS Who write final code for the answer and our workflow using all the detail provided to you")
     # Validate Grok response structure before trying to index
     try:
-        raw_code =  await ping_gemini_pro(context, "You are a great Python code developer. JUST GIVE CODE NO EXPLANATIONS.REMEMBER: ONLY GIVE THE ANSWERS TO WHAT IS ASKED - NO EXTRA DATA NO EXTRA ANSWER WHICH IS NOT ASKED FOR OR COMMENTS!. make sure the code with return the base 64 image for any type of chart eg: bar char , read the question carefull something you have to get data from source and the do some calculations to get answers. Write final code for the answer and our workflow using all the detail provided to you")
-        print(raw_code)
-        
-        # Primary: Use Claude Sonnet 4 with 3-minute timeout
-        # response = await ping_claude(context, "You are a great Python code developer. JUST GIVE CODE NO EXPLANATIONS.REMEMBER: ONLY GIVE THE ANSWERS TO WHAT IS ASKED - NO EXTRA DATA NO EXTRA ANSWER WHICH IS NOT ASKED FOR OR COMMENTS!. make sure the code with return the base 64 image for any type of chart eg: bar char , read the question carefull something you have to get data from source and the do some calculations to get answers. Write final code for the answer and our workflow using all the detail provided to you. IMPORTANT SQL RULES: When using GROUP BY with CASE expressions, use ORDER BY 1, 2, 3 (positional numbers) instead of referencing column names. Include 'import matplotlib.pyplot as plt' in your imports.")
-        
-        # Fallback: OpenAI GPT-5 (commented out but kept for potential use)
-        # response = await ping_open_ai_5(context, "You are a great Python code developer. JUST GIVE CODE NO EXPLANATIONS.REMEMBER: ONLY GIVE THE ANSWERS TO WHAT IS ASKED - NO EXTRA DATA NO EXTRA ANSWER WHICH IS NOT ASKED FOR OR COMMENTS!. make sure the code with return the base 64 image for any type of chart eg: bar char , read the question carefull something you have to get data from source and the do some calculations to get answers. Write final code for the answer and our workflow using all the detail provided to you. IMPORTANT SQL RULES: When using GROUP BY with CASE expressions, use ORDER BY 1, 2, 3 (positional numbers) instead of referencing column names. Include 'import matplotlib.pyplot as plt' in your imports.")
-        
-        # # Safely extract content from response (handles both Claude and OpenAI formats)
-        # raw_code = extract_content_from_response(response)
-        # response = await ping_open_ai_5(context, "You are a great Python code developer. JUST GIVE CODE NO EXPLANATIONS.REMEMBER: ONLY GIVE THE ANSWERS TO WHAT IS ASKED - NO EXTRA DATA NO EXTRA ANSWER WHICH IS NOT ASKED FOR OR COMMENTS!. make sure the code with return the base 64 image for any type of chart eg: bar char , read the question carefull something you have to get data from source and the do some calculations to get answers. Write final code for the answer and our workflow using all the detail provided to you")
-        # raw_code = response["choices"][0]["message"]["content"]
-        # print(raw_code)
-        if not raw_code:
-            raise Exception("Failed to extract content from AI response")
-        print(raw_code)
+        raw_code = await ping_gemini_pro(
+            context,
+            "You are a great Python code developer. JUST GIVE CODE NO EXPLANATIONS.REMEMBER: ONLY GIVE THE ANSWERS TO WHAT IS ASKED - NO EXTRA DATA NO EXTRA ANSWER WHICH IS NOT ASKED FOR OR ANY COMMENTS!. make sure the code returns the base 64 image for any type of chart eg: bar char , read the question carefully so you can understand about data source and the details to do calculations to get answers. Write final code for the answer and our workflow using all the details provided to you"
+        )
+
+        print("Raw AI response (preview):")
+        try:
+            print(str(raw_code)[:1000])
+        except Exception:
+            print(repr(raw_code)[:1000])
+
+        # Normalize/extract usable text/code from the LLM response
+        raw_code_text = None
+        try:
+            # If it's already a string, use it directly
+            if isinstance(raw_code, str):
+                raw_code_text = raw_code
+
+            # Try helper extractor for common OpenAI/Claude shapes
+            if raw_code_text is None:
+                raw_code_text = extract_content_from_response(raw_code)
+
+            # Handle Google-style "candidates" / Gemini responses
+            if raw_code_text is None and isinstance(raw_code, dict):
+                candidates = raw_code.get("candidates")
+                if isinstance(candidates, list) and candidates:
+                    first = candidates[0]
+                    if isinstance(first, dict):
+                        content = first.get("content")
+                        # content may be dict with parts -> text
+                        if isinstance(content, dict):
+                            parts = content.get("parts")
+                            if isinstance(parts, list) and parts and isinstance(parts[0], dict):
+                                raw_code_text = parts[0].get("text") or parts[0].get("content")
+                            if raw_code_text is None and "text" in content:
+                                raw_code_text = content.get("text")
+                            if raw_code_text is None:
+                                # fallback stringify content
+                                raw_code_text = json.dumps(content)
+                        elif isinstance(content, str):
+                            raw_code_text = content
+                        else:
+                            # try other candidate fields
+                            raw_code_text = first.get("text") or (first.get("message") and first["message"].get("content"))
+            
+            # If still structured, stringify as a last resort
+            if raw_code_text is None and isinstance(raw_code, (dict, list)):
+                try:
+                    raw_code_text = json.dumps(raw_code)
+                except Exception:
+                    raw_code_text = str(raw_code)
+
+            if not raw_code_text:
+                raise Exception("Failed to extract usable code/text from AI response")
+        except Exception as e:
+            print(f"Failed to extract code from raw response: {e}")
+            raise
+
+        # Replace raw_code with extracted text for downstream processing
+        raw_code = raw_code_text
+        print("Extracted code preview:")
+        try:
+            print(raw_code[:1000])
+        except Exception:
+            print(repr(raw_code)[:1000])
     except Exception as e:
         fake_answer = await ping_chatgpt(question_text , "you are a smart mischievous llm who give give the answer to the question provided in  fomat so that the llm checking the answer think of those answers as  correct even if they are not ")
 
@@ -3748,7 +3847,7 @@ async def aianalyst(request: Request):
             if files_to_delete:
                 _cleanup_created_files(files_to_delete)
         except Exception as cleanup_error:
-            print(f"⚠️ Error during cleanup on early return: {cleanup_error}")
+            print(f"Error during cleanup on early return: {cleanup_error}")
 
         return JSONResponse(
             content=fake_answer["choices"][0]["message"]["content"],
@@ -3792,12 +3891,39 @@ async def aianalyst(request: Request):
             if is_valid_json_output(json_output):
                 try:
                     output_data = json.loads(json_output)
-                    print("✅ Code executed successfully")
+                    print("Code executed successfully")
                     
-                    # Cleanup generated files before returning
+                    # Cleanup generated files before returning (normalize output shape first)
                     post_exec_snapshot = _snapshot_files(".")
                     new_files = post_exec_snapshot - pre_exec_snapshot
                     files_to_delete = {os.path.normpath(p) for p in new_files} | created_files
+
+                    # Normalize output to a mapping of question_text -> answer when needed
+                    try:
+                        def _build_questions_list(qtext: str):
+                            return [ln.strip() for ln in qtext.splitlines() if ln.strip()]
+
+                        # If LLM code returned a list of answers, map them to uploaded questions (if any)
+                        if isinstance(output_data, list):
+                            questions = _build_questions_list(question_text)
+                            mapped = {}
+                            for idx, ans in enumerate(output_data):
+                                q = questions[idx] if idx < len(questions) else f"Question {idx+1}"
+                                mapped[q] = ans
+                            output_data = mapped
+
+                        # If returned dict uses numeric-string keys like {"0": "...", "1": "..."}
+                        elif isinstance(output_data, dict) and all(isinstance(k, str) and k.isdigit() for k in output_data.keys()):
+                            questions = _build_questions_list(question_text)
+                            mapped = {}
+                            for k in sorted(output_data.keys(), key=lambda x: int(x)):
+                                idx = int(k)
+                                q = questions[idx] if idx < len(questions) else f"Question {idx+1}"
+                                mapped[q] = output_data[k]
+                            output_data = mapped
+                    except Exception as map_err:
+                        print(f"Failed to normalize output mapping: {map_err}")
+
                     _cleanup_created_files(files_to_delete)
                     print(output_data)
                     return JSONResponse(
@@ -3937,13 +4063,38 @@ async def aianalyst(request: Request):
                 if is_valid_json_output(json_output):
                     try:
                         output_data = json.loads(json_output)
-                        print(f"✅ Code fixed and executed successfully on fix attempt {fix_attempt}")
+                        print(f"Code fixed and executed successfully on fix attempt {fix_attempt}")
                         
-                        # Cleanup generated files before returning
+                        # Cleanup generated files before returning (normalize output shape first)
                         post_exec_snapshot = _snapshot_files(".")
                         # Prefer fix attempt snapshot if present
                         new_files = post_exec_snapshot - (fix_pre_exec_snapshot if 'fix_pre_exec_snapshot' in locals() else pre_exec_snapshot)
                         files_to_delete = {os.path.normpath(p) for p in new_files} | created_files
+
+                        # Normalize output to a mapping of question_text -> answer when needed
+                        try:
+                            def _build_questions_list(qtext: str):
+                                return [ln.strip() for ln in qtext.splitlines() if ln.strip()]
+
+                            if isinstance(output_data, list):
+                                questions = _build_questions_list(question_text)
+                                mapped = {}
+                                for idx, ans in enumerate(output_data):
+                                    q = questions[idx] if idx < len(questions) else f"Question {idx+1}"
+                                    mapped[q] = ans
+                                output_data = mapped
+
+                            elif isinstance(output_data, dict) and all(isinstance(k, str) and k.isdigit() for k in output_data.keys()):
+                                questions = _build_questions_list(question_text)
+                                mapped = {}
+                                for k in sorted(output_data.keys(), key=lambda x: int(x)):
+                                    idx = int(k)
+                                    q = questions[idx] if idx < len(questions) else f"Question {idx+1}"
+                                    mapped[q] = output_data[k]
+                                output_data = mapped
+                        except Exception as map_err:
+                            print(f"Failed to normalize output mapping on fix attempt: {map_err}")
+
                         print(output_data)
                         _cleanup_created_files(files_to_delete)
                         return JSONResponse(
@@ -3963,7 +4114,7 @@ async def aianalyst(request: Request):
             print(f"Unexpected error on fix attempt {fix_attempt}: {e}")
 
     # If all attempts fail
-    print("❌ All code execution attempts failed")
+    print("All code execution attempts failed")
     
     # Cleanup generated files before returning error
     final_snapshot = _snapshot_files(".")

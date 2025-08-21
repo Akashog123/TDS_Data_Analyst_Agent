@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Data Analyst Agent</title>
+  <link rel="icon" href="/favicon.ico"/>
+  <!-- Optional: Lightweight CSS framework (non-blocking); safe to remove
+       <link rel="stylesheet" href="https://unpkg.com/@picocss/pico@1.5.10/css/pico.min.css" media="print" onload="this.media='all'">
+  -->
+<style>
+/* 1) Design tokens */
+:root{
+  --color-bg:#0b1020; --color-surface:#111936; --color-surface-2:#0f1630;
+  --color-text:#e6ebff; --color-text-muted:#b7c0e6;
+  --color-primary:#6ea8fe; --color-primary-600:#5a93e6; --color-primary-700:#4778bf;
+  --color-success:#28a745; --color-warning:#f0ad4e; --color-danger:#ff6b6b;
+  --color-border:#2a3563; --color-focus:#9ec5fe;
+  --color-code-bg:#0b132b; --color-drop-hover:#153066;
+
+  --font-sans: system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Cantarell,Noto Sans,"Helvetica Neue",Arial,"Apple Color Emoji","Segoe UI Emoji","Segoe UI Symbol";
+  --text-sm: 0.875rem; --text-md:1rem; --text-lg:1.125rem; --text-xl:1.375rem;
+  --line-height:1.55;
+
+  --space-1:4px; --space-2:8px; --space-3:12px; --space-4:16px; --space-5:24px; --space-6:32px;
+
+  --radius-1:6px; --radius-2:10px; --radius-3:14px;
+  --shadow-1: 0 2px 8px rgba(0,0,0,0.25);
+  --shadow-2: 0 8px 24px rgba(0,0,0,0.35);
+  --shadow-focus: 0 0 0 3px rgba(110,168,254,0.35);
+
+  --container-max: 1200px; --grid-gap: clamp(12px, 2vw, 24px);
+}
+
+/* 2) Base/reset and typography */
+*{box-sizing:border-box}
+html,body{height:100%}
+html{scroll-behavior:smooth}
+body{
+  margin:0; background:linear-gradient(180deg, var(--color-bg), #060a18 60%, #030611);
+  color:var(--color-text); font-family:var(--font-sans); line-height:var(--line-height);
+}
+img{max-width:100%; height:auto; display:block}
+a{color:var(--color-primary); text-decoration:none}
+a:hover{text-decoration:underline}
+h1,h2,h3,h4{margin:0 0 var(--space-3) 0; font-weight:600}
+p{margin:0 0 var(--space-4) 0}
+code,pre{font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono","Courier New", monospace}
+
+/* 3) Layout */
+header{
+  position:sticky; top:0; z-index:10; -webkit-backdrop-filter:saturate(180%) blur(8px); backdrop-filter:saturate(180%) blur(8px);
+  background-color: rgba(17, 54, 43, 0.95);
+  background:linear-gradient(180deg, rgba(64, 76, 117, 0.9), rgba(17,25,54,0.6));
+  border-bottom:1px solid var(--color-border);
+}
+.header-inner{
+  max-width:var(--container-max); margin:0 auto; padding:var(--space-3) var(--space-5);
+  display:flex; align-items:center; justify-content:space-between; gap:var(--space-2);
+}
+.brand{display:flex; align-items:center; gap:12px}
+.brand .logo{
+  width:36px; height:36px; border-radius:8px; background:linear-gradient(135deg, var(--color-primary), #8bd3ff);
+  box-shadow:inset 0 0 20px rgba(255,255,255,0.2), 0 10px 20px rgba(0,0,0,0.35);
+}
+.brand .title{font-size:1.125rem; letter-spacing:0.3px}
+header .subtitle{color:var(--color-text-muted); font-size:var(--text-sm)}
+
+/* Layout: stack sections vertically (Upload above Results) */
+.container{
+  max-width:var(--container-max); margin:0 auto; padding: var(--space-6) var(--space-4);
+  display:flex; flex-direction: column; gap: var(--grid-gap);
+}
+
+.section-card{
+  background: linear-gradient(180deg, var(--color-surface), var(--color-surface-2));
+  border:1px solid var(--color-border); border-radius: var(--radius-2);
+  box-shadow: var(--shadow-1); padding: var(--space-5);
+}
+.section-card h2{font-size: var(--text-xl); margin-bottom: var(--space-4)}
+
+/* 4) Form, inputs, buttons */
+.form-grid{display:grid; gap: var(--space-4)}
+.file-input{
+  border:2px dashed var(--color-border); border-radius: var(--radius-2);
+  background: rgba(255,255,255,0.02); padding: var(--space-5);
+  display:flex; align-items:center; justify-content:center; text-align:center;
+  cursor:pointer; transition: border-color .2s ease, background .2s ease, transform .15s ease;
+  min-height: 120px; position:relative; outline:none;
+}
+.file-input:hover{background: rgba(255,255,255,0.06)}
+.file-input.is-dragover{background: var(--color-drop-hover); border-color: var(--color-primary); box-shadow: 0 0 0 3px rgba(110,168,254,0.25)}
+.file-input:focus-visible{outline:none; box-shadow: var(--shadow-focus); border-color: var(--color-focus)}
+.file-input .hint{color: var(--color-text-muted); font-size: var(--text-sm)}
+.info{
+  margin-top: var(--space-2); color: var(--color-text-muted); font-size: var(--text-sm);
+}
+
+.actions{
+  display:flex; flex-wrap:wrap; gap: var(--space-3); justify-content:flex-end; margin-top: var(--space-2);
+}
+.btn{
+  appearance:none; border:1px solid transparent; border-radius: var(--radius-1);
+  padding: 10px 16px; font-weight:600; font-size: var(--text-md); cursor:pointer;
+  color:#0a1020; background: linear-gradient(180deg, var(--color-primary), var(--color-primary-600));
+  box-shadow: 0 6px 16px rgba(110,168,254,0.25); transition: transform .1s ease, box-shadow .2s ease, filter .2s ease;
+}
+.btn:hover{transform: translateY(-1px); filter: brightness(1.03)}
+.btn:focus-visible{outline:none; box-shadow: var(--shadow-focus)}
+.btn:disabled, .btn[aria-busy="true"]{opacity:0.6; cursor:not-allowed; box-shadow:none}
+.btn-secondary{
+  color: var(--color-text); background: transparent; border-color: var(--color-border);
+}
+
+/* 5) Loading banner */
+#loading{display:none; margin-bottom: var(--space-4)}
+#loading.active{
+  display:flex; align-items:center; gap: var(--space-3); padding: var(--space-3);
+  background: rgba(110,168,254,0.08); border:1px dashed var(--color-primary-700); border-radius: var(--radius-1);
+}
+.spinner{
+  width:18px; height:18px; border:3px solid rgba(110,168,254,0.25); border-top-color: var(--color-primary);
+  border-radius:50%; animation: spin 1s linear infinite;
+}
+@keyframes spin{to{transform: rotate(360deg)}}
+
+/* 6) Results */
+#results h3{margin-bottom: var(--space-3)}
+#resultsContent{display:grid; gap: var(--space-3); grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); align-items: start}
+.result-item{
+  padding: var(--space-4); background: rgba(255,255,255,0.02);
+  border:1px solid var(--color-border); border-radius: var(--radius-2); box-shadow: var(--shadow-1);
+  min-width:0;
+}
+.result-item.error{border-left:4px solid var(--color-danger); background: rgba(255,0,0,0.06)}
+.question{font-weight:600; margin-bottom: var(--space-2)}
+.answer pre{
+  background: var(--color-code-bg); padding: var(--space-3); border-radius: var(--radius-1);
+  overflow:auto; color: #0b0b2c; border:1px solid #202a55;
+  white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+}
+
+/* 7) Modal */
+#imageModal{
+  display:none; position:fixed; inset:0; background: rgba(0,0,0,0.65);
+  -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); z-index:1000; align-items:center; justify-content:center; padding: var(--space-6);
+}
+#imageModal.active{display:flex}
+#modalImage{
+  max-width: min(100%, 960px); max-height: 80vh; border-radius: var(--radius-2);
+  box-shadow: var(--shadow-2); border:1px solid var(--color-border);
+}
+#imageModal .close{
+  position:absolute; top: 16px; right: 16px; background: var(--color-surface); color: var(--color-text);
+  border:1px solid var(--color-border); border-radius: 999px; width:36px; height:36px;
+  display:grid; place-items:center; cursor:pointer; box-shadow: var(--shadow-1);
+}
+#imageModal .close:hover{filter: brightness(1.1)}
+#imageModal .close:focus-visible{outline:none; box-shadow: var(--shadow-focus)}
+
+/* 8) Footer */
+footer{border-top:1px solid var(--color-border); color: var(--color-text-muted)}
+.footer-inner{max-width:var(--container-max); margin:0 auto; padding: var(--space-5) var(--space-4); font-size: var(--text-sm)}
+
+/* 9) Responsive tweaks */
+@media (max-width: 600px){
+  .actions{justify-content:stretch}
+  .btn{flex:1 1 auto}
+}
+
+/* 10) Dark mode via prefers-color-scheme (base already dark; keep overrides illustrative) */
+@media (prefers-color-scheme: light){
+  :root{ --color-bg:#f5f7ff; --color-surface:#ffffff; --color-surface-2:#f6f8ff; --color-text:#0b1020; --color-text-muted:#475072; --color-border:#d9dfff; --color-code-bg:#f1f3ff; --color-drop-hover:#e8f0ff; }
+  body{background: linear-gradient(180deg, var(--color-bg), #eef1ff)}
+  .btn{color:#071026}
+}
+
+/* 11) Reduced motion */
+@media (prefers-reduced-motion: reduce){
+  *{animation-duration:0.001ms !important; animation-iteration-count:1 !important; transition-duration:0.001ms !important; scroll-behavior:auto !important}
+}
+</style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <div>
+          <!-- <div class="title"> -->
+            <h2>Data Analyst Agent</h2>
+          <!-- </div> -->
+          <div class="subtitle">
+            <h4>Upload questions and an optional data file to get instant answers</h4>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="section-card" aria-labelledby="upload-title">
+      <h2 id="upload-title">Upload inputs:</h2>
+      <form id="analysisForm" class="form-grid">
+        <!-- Questions file (REQUIRED) -->
+        <div class="form-group">
+          <label for="questions_file">Questions File (.txt) <span style="color:#dc3545">*</span></label>
+          <div class="file-input-wrapper">
+            <div class="file-input" id="questionsDrop" tabindex="0" role="button" aria-label="Upload questions file (.txt)" aria-describedby="questionsInfo">
+              <input type="file" id="questions_file" name="questions_file" accept=".txt"/>
+              <span class="hint">📁 Click to upload your questions (.txt)</span>
+            </div>
+          </div>
+          <div id="questionsInfo" class="info" aria-live="polite"></div>
+        </div>
+
+        <!-- Dataset file (OPTIONAL) -->
+        <div class="form-group">
+          <label for="data_file">Upload file (Optional)</label>
+          <div class="file-input-wrapper">
+            <div class="file-input" id="dataDrop" tabindex="0" role="button" aria-label="Upload dataset file (optional)" aria-describedby="dataInfo">
+              <input type="file" id="data_file" name="data_file" accept=".csv,.xlsx,.xls,.json,.parquet,.txt"/>
+              <span class="hint">📁 Click or drag & drop your file</span>
+            </div>
+          </div>
+          <div id="dataInfo" class="info" aria-live="polite"></div>
+        </div>
+
+        <div class="actions">
+          <button type="submit" class="btn" id="submitBtn">Analyze Data</button>
+          <button type="button" class="btn btn-secondary" id="clearBtn">Clear</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="section-card" aria-labelledby="results-title">
+      <h2 id="results-title">Results:</h2>
+      <div class="loading" id="loading" role="status" aria-live="polite">
+        <div class="spinner"></div>
+        <p>Analyzing your data... This may take a few moments.</p>
+      </div>
+
+      <div class="results" id="results" role="region" aria-label="Analysis results">
+        <div id="resultsContent"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <span>Data Analyst • UI</span>
+    </div>
+  </footer>
+
+  <!-- Image Modal -->
+  <div id="imageModal" class="modal" role="dialog" aria-modal="true" tabindex="-1" aria-label="Visualization preview">
+    <span class="close" role="button" tabindex="0" aria-label="Close dialog">&times;</span>
+    <img class="modal-content" id="modalImage" alt="Visualization" tabindex="0"/>
+  </div>
+
+  <script>
+    /* ---------- Image normalization helpers ---------- */
+    function normalizeImageData(answer) {
+      // Try to pick a plausible image string from various answer shapes
+      const pickFromObject = (obj) => {
+        if (!obj || typeof obj !== 'object') return null;
+        const keys = ['image', 'base64', 'base64_image', 'plot', 'data', 'data_uri', 'uri', 'img', 'png', 'jpeg'];
+        for (const k of keys) {
+          if (typeof obj[k] === 'string' && obj[k].trim()) return obj[k].trim();
+        }
+        // Fallback: scan string fields for data URIs or base64-like contents
+        for (const k in obj) {
+          const v = obj[k];
+          if (typeof v === 'string' && v.trim()) {
+            const t = tryString(v.trim());
+            if (t) return t;
+          }
+        }
+        return null;
+      };
+
+      const tryString = (s) => {
+        if (!s || typeof s !== 'string') return null;
+        s = s.trim().replace(/^data:aimage\//i, 'data:image/');
+        if (/^data:image\//i.test(s)) return s;
+        const base64Like = /^[A-Za-z0-9+/=\r\n]+$/.test(s) && s.length > 200 && !/\s{2,}/.test(s);
+        if (base64Like) return 'data:image/png;base64,' + s;
+        return null;
+      };
+
+      // If the answer is an array, try elements in order
+      if (Array.isArray(answer)) {
+        for (const el of answer) {
+          if (typeof el === 'string') {
+            const t = tryString(el);
+            if (t) return t;
+          } else if (el && typeof el === 'object') {
+            const picked = pickFromObject(el);
+            const t = tryString(picked);
+            if (t) return t;
+          }
+        }
+      }
+
+      // If it's an object (non-array), try known keys
+      if (answer && typeof answer === 'object' && !Array.isArray(answer)) {
+        const picked = pickFromObject(answer);
+        const t = tryString(picked);
+        if (t) return t;
+      }
+
+      // If it's a raw string
+      if (typeof answer === 'string') {
+        const t = tryString(answer);
+        if (t) return t;
+      }
+
+      return null;
+    }
+
+    function renderAnswerInto(answer, container, onImageClick) {
+      const maybeImg = normalizeImageData(answer);
+      if (maybeImg) {
+        const img = document.createElement('img');
+        img.src = maybeImg;
+        img.alt = 'Generated visualization';
+        img.addEventListener('click', () => onImageClick(maybeImg));
+        container.appendChild(img);
+        return;
+      }
+      const text = (answer && typeof answer === 'object') ? JSON.stringify(answer, null, 2) : String(answer ?? '');
+      if (text.includes('\n') || text.length > 120) {
+        const pre = document.createElement('pre');
+        pre.style.whiteSpace = 'pre-wrap';
+        pre.style.background = '#f8f9fa';
+        pre.style.padding = '15px';
+        pre.style.borderRadius = '5px';
+        pre.style.overflow = 'auto';
+        pre.textContent = text;
+        container.appendChild(pre);
+      } else {
+        container.textContent = text;
+      }
+    }
+
+    /* ---------------- App ---------------- */
+    class DataAnalystApp {
+      constructor() {
+        this.form = document.getElementById('analysisForm');
+        this.qFileInput = document.getElementById('questions_file');
+        this.dFileInput = document.getElementById('data_file');
+        this.qDrop = document.getElementById('questionsDrop');
+        this.dDrop = document.getElementById('dataDrop');
+        this.qInfo = document.getElementById('questionsInfo');
+        this.dInfo = document.getElementById('dataInfo');
+        this.submitBtn = document.getElementById('submitBtn');
+        this.clearBtn = document.getElementById('clearBtn');
+        this.loading = document.getElementById('loading');
+        this.results = document.getElementById('results');
+        this.resultsContent = document.getElementById('resultsContent');
+        this.modal = document.getElementById('imageModal');
+        this.modalImage = document.getElementById('modalImage');
+        this.closeModal = document.querySelector('.close');
+        this.previouslyFocused = null;
+        this.modalKeydownHandler = null;
+        this.initEventListeners();
+      }
+
+      initEventListeners() {
+        this.form.addEventListener('submit', (e) => this.handleSubmit(e));
+        this.clearBtn.addEventListener('click', () => this.clearForm());
+        this.qFileInput.addEventListener('change', (e) => this.handleFileSelect(e, 'q'));
+        this.dFileInput.addEventListener('change', (e) => this.handleFileSelect(e, 'd'));
+
+        // Make results a landmark region for assistive tech
+        this.results.setAttribute('role','region');
+        this.results.setAttribute('aria-label','Analysis results');
+
+        // Keyboard activations for drop zones
+        this.qDrop.setAttribute('tabindex','0');
+        this.qDrop.setAttribute('role','button');
+        this.qDrop.setAttribute('aria-label','Upload questions file (.txt)');
+        this.qDrop.setAttribute('aria-describedby','questionsInfo');
+        this.qDrop.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.qFileInput.click(); }
+        });
+
+        this.dDrop.setAttribute('tabindex','0');
+        this.dDrop.setAttribute('role','button');
+        this.dDrop.setAttribute('aria-label','Upload dataset file (optional)');
+        this.dDrop.setAttribute('aria-describedby','dataInfo');
+        this.dDrop.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.dFileInput.click(); }
+        });
+
+        // Drag-over visual state
+        this.setupDrop(this.dDrop, (files) => { if (files && files.length > 0) { this.dFileInput.files = files; this.handleFileSelect({ target: { files } }, 'd'); } });
+        this.setupDrop(this.qDrop, (files) => { if (files && files.length > 0) { this.qFileInput.files = files; this.handleFileSelect({ target: { files } }, 'q'); } });
+
+        // Modal controls
+        this.closeModal.addEventListener('click', () => this.hideImageModal());
+        this.closeModal.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.hideImageModal(); }
+        });
+        this.modal.addEventListener('click', (e) => { if (e.target === this.modal) this.hideImageModal(); });
+      }
+
+      setupDrop(zone, onDropFiles) {
+        zone.addEventListener('dragenter', (e) => { e.preventDefault(); zone.classList.add('is-dragover'); });
+        zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('is-dragover'); });
+        zone.addEventListener('dragleave', (e) => { e.preventDefault(); zone.classList.remove('is-dragover'); });
+        zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('is-dragover'); onDropFiles(e.dataTransfer.files); });
+      }
+
+      handleFileSelect(event, type) {
+        const file = event.target.files[0];
+        if (type === 'q') {
+          if (file) { this.qInfo.innerHTML = `<strong>Questions:</strong> ${file.name} (${(file.size / 1024).toFixed(2)} KB)`; this.qInfo.style.display = 'block'; }
+          else { this.qInfo.style.display = 'none'; }
+        } else {
+          if (file) { this.dInfo.innerHTML = `<strong>Dataset:</strong> ${file.name} (${(file.size / 1024).toFixed(2)} KB)`; this.dInfo.style.display = 'block'; }
+          else { this.dInfo.style.display = 'none'; }
+        }
+      }
+
+      async handleSubmit(event) {
+        event.preventDefault();
+        if (!this.qFileInput.files[0]) { alert('Please upload your questions .txt file.'); return; }
+        this.showLoading(); this.hideResults();
+
+        try {
+          const formData = new FormData();
+          formData.append('questions_file', this.qFileInput.files[0]);
+          if (this.dFileInput.files[0]) formData.append('data_file', this.dFileInput.files[0]);
+
+          const response = await fetch('/api', { method:'POST', body:formData });
+
+          if (!response.ok) {
+            let msg = `HTTP ${response.status}`;
+            try { const err = await response.json(); if (err && err.detail) msg = err.detail; } catch {}
+            throw new Error(msg);
+          }
+
+          const data = await response.json();
+          this.displayResults(data);
+        } catch (err) {
+          console.error('Analysis failed:', err);
+          this.displayError(err.message || 'Unknown error');
+        } finally {
+          this.hideLoading();
+        }
+      }
+
+      displayResults(data) {
+        this.resultsContent.innerHTML = '';
+        if (data.error) { this.displayError(data.error); return; }
+        Object.entries(data).forEach(([question, answer]) => {
+          const item = document.createElement('div');
+          item.className = 'result-item';
+          const qDiv = document.createElement('h4');
+          qDiv.className = 'question';
+          qDiv.textContent = question;
+          const aDiv = document.createElement('div');
+          aDiv.className = 'answer';
+          renderAnswerInto(answer, aDiv, (src) => this.showImageModal(src));
+          item.appendChild(qDiv); item.appendChild(aDiv);
+          this.resultsContent.appendChild(item);
+        });
+        this.showResults(); this.scrollToResults();
+      }
+
+      displayError(message) {
+        this.resultsContent.innerHTML = '';
+        const item = document.createElement('div');
+        item.className = 'result-item error';
+        const title = document.createElement('h4');
+        title.className = 'question';
+        title.textContent = '❌ Error';
+        const content = document.createElement('div');
+        content.className = 'answer';
+        content.textContent = message;
+        item.appendChild(title); item.appendChild(content);
+        this.resultsContent.appendChild(item);
+        this.showResults(); this.scrollToResults();
+      }
+
+      showImageModal(src) {
+        this.modalImage.src = src;
+        this.previouslyFocused = document.activeElement;
+        this.modal.classList.add('active');
+        document.body.style.overflow = 'hidden';
+        // Focus trap
+        const focusables = [this.closeModal, this.modalImage];
+        this.closeModal.focus();
+        this.modalKeydownHandler = (e) => {
+          if (e.key === 'Escape') { e.preventDefault(); this.hideImageModal(); return; }
+          if (e.key === 'Tab') {
+            e.preventDefault();
+            const current = document.activeElement;
+            let idx = focusables.indexOf(current);
+            if (idx === -1) idx = 0;
+            idx = e.shiftKey ? (idx - 1 + focusables.length) % focusables.length : (idx + 1) % focusables.length;
+            focusables[idx].focus();
+          }
+        };
+        this.modal.addEventListener('keydown', this.modalKeydownHandler);
+      }
+
+      hideImageModal() {
+        this.modal.classList.remove('active');
+        document.body.style.overflow = 'auto';
+        if (this.modalKeydownHandler) {
+          this.modal.removeEventListener('keydown', this.modalKeydownHandler);
+          this.modalKeydownHandler = null;
+        }
+        if (this.previouslyFocused && this.previouslyFocused.focus) {
+          this.previouslyFocused.focus();
+          this.previouslyFocused = null;
+        }
+      }
+
+      showLoading() { this.loading.classList.add('active'); this.submitBtn.disabled = true; this.submitBtn.textContent = '⏳ Analyzing...'; }
+      hideLoading() { this.loading.classList.remove('active'); this.submitBtn.disabled = false; this.submitBtn.textContent = '🚀 Analyze Data'; }
+      showResults() { this.results.style.display = 'block'; }
+      hideResults() { this.results.style.display = 'none'; }
+      scrollToResults() { setTimeout(() => this.results.scrollIntoView({ behavior:'smooth', block:'start' }), 100); }
+      clearForm() { this.qFileInput.value = ''; this.dFileInput.value = ''; this.qInfo.style.display = 'none'; this.dInfo.style.display = 'none'; this.hideResults(); this.hideLoading(); }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => { new DataAnalystApp(); });
+  </script>
+</body>
+</html>
